@@ -2118,6 +2118,9 @@ static switch_status_t sofia_receive_message(switch_core_session_t *session, swi
 									  switch_stristr("Acrobits", ua) ||									  
 									  switch_stristr("Yealink", ua) ||
 									  switch_stristr("Mitel", ua) ||
+									  switch_stristr("Digium", ua) ||
+									  switch_stristr("Sangoma", ua) ||
+									  switch_stristr("Htek", ua) ||
 									  switch_stristr("Panasonic", ua))) {
 							snprintf(message, sizeof(message), "P-Asserted-Identity: \"%s\" <sip:%s@%s>", name, number, tech_pvt->profile->sipip);
 
