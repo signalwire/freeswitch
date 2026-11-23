@@ -1017,7 +1017,7 @@ static const char *basic_gets(int *cnt)
 	return command_buf;
 }
 
-static void print_banner(FILE *stream, int color)
+static void print_heading(FILE *stream, const char *text, int color)
 {
 #ifdef WIN32
 	HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1025,14 +1025,14 @@ static void print_banner(FILE *stream, int color)
 	int use_color = color && GetConsoleScreenBufferInfo(console, &info);
 
 	if (use_color) {
-		SetConsoleTextAttribute(console, ESL_SEQ_FYELLOW);
+		SetConsoleTextAttribute(console, ESL_SEQ_FCYAN);
 	}
 #else
 	if (color) {
-		fprintf(stream, "%s%s", ESL_SEQ_DEFAULT_COLOR, ESL_SEQ_FYELLOW);
+		fprintf(stream, "%s\033[1m%s", ESL_SEQ_DEFAULT_COLOR, ESL_SEQ_FCYAN);
 	}
 #endif
-	fprintf(stream, "\nFreeSWITCH console powered by FS PBX (www.fspbx.com)\n\n");
+	fputs(text, stream);
 #ifdef WIN32
 	fflush(stream);
 	if (use_color) {
@@ -1045,12 +1045,39 @@ static void print_banner(FILE *stream, int color)
 #endif
 }
 
-static void print_status(FILE *stream, esl_handle_t *handle)
+static void print_banner(FILE *stream, int color)
+{
+	print_heading(stream,
+		"\n"
+		"   ______ _____    _____  ____  __   __\n"
+		"  |  ____/ ____|  |  __ \\|  _ \\ \\ \\ / /\n"
+		"  | |__ | (___    | |__) | |_) | \\ V /\n"
+		"  |  __| \\___ \\   |  ___/|  _ <   > <\n"
+		"  | |    ____) |  | |    | |_) | / . \\\n"
+		"  |_|   |_____/   |_|    |____/ /_/ \\_\\\n"
+		"\n"
+		"  FreeSWITCH console                 www.fspbx.com\n"
+		"  ================================================\n", color);
+}
+
+static void print_status(FILE *stream, esl_handle_t *handle, int color)
 {
 	const char *body = NULL;
+	char heading[256];
 
 	/* Read the connected server's version and statistics before enabling logs. */
 	esl_mutex_lock(MUTEX);
+	if (esl_send_recv(handle, "api version short\n\n") == ESL_SUCCESS && handle->last_sr_event) {
+		body = handle->last_sr_event->body;
+	}
+	if (!esl_strlen_zero(body) && strncasecmp(body, "-ERR", 4)) {
+		snprintf(heading, sizeof(heading), "  RUNNING FREESWITCH  %.*s\n", (int) strcspn(body, "\r\n"), body);
+	} else {
+		snprintf(heading, sizeof(heading), "  RUNNING FREESWITCH  unavailable (type version)\n");
+	}
+	print_heading(stream, heading, color);
+	print_heading(stream, "  ================================================\n\n", color);
+	body = NULL;
 	if (esl_send_recv(handle, "api status\n\n") == ESL_SUCCESS && handle->last_sr_event) {
 		body = handle->last_sr_event->body;
 	}
@@ -1810,7 +1837,7 @@ int main(int argc, char *argv[])
 	}
 	print_banner(stdout, is_color);
 	if (!global_profile->batch_mode) {
-		print_status(stdout, &handle);
+		print_status(stdout, &handle, is_color);
 	}
 	fprintf(stdout, "Type status to refresh, /help for commands, /exit to quit.\n\n");
 	if (!argv_quiet && !profile->quiet) {
