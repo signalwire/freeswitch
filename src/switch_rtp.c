@@ -1187,6 +1187,11 @@ static void handle_ice(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void *d
 		if (!ok) ok = !memcmp(packet->header.id, ice->last_sent_id, 12);
 
 		if (packet->header.type == SWITCH_STUN_BINDING_RESPONSE) {
+			/* Only the first response to our connectivity check restarts the video leg.
+			 * Checks are sent every RTP_STUN_FREQ, so reinitializing on every response
+			 * requests a key frame from the peer about once a second. */
+			const int first_response = !ice->rready;
+
 			ok = 1;
 
 			if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
@@ -1212,7 +1217,7 @@ static void handle_ice(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void *d
 				}
 			}
 
-			if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
+			if (first_response && rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
 				switch_core_session_video_reinit(rtp_session->session);
 			}
 		}
