@@ -57,6 +57,57 @@ static const char *partner_uuid_copy_repeat(switch_core_session_t *session, char
 	return uuid;
 }
 
+#define EXPAND_CB_MAX_VALUES 8
+
+typedef struct {
+	int calls;
+	char names[EXPAND_CB_MAX_VALUES][64];
+	char values[EXPAND_CB_MAX_VALUES][64];
+} expand_cb_record_t;
+
+/* Records each name and value it receives and writes the value enclosed in [] */
+static switch_status_t expand_bracket_callback(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data)
+{
+	expand_cb_record_t *rec = (expand_cb_record_t *) user_data;
+
+	if (rec->calls < EXPAND_CB_MAX_VALUES) {
+		switch_copy_string(rec->names[rec->calls], name, sizeof(rec->names[0]));
+		switch_copy_string(rec->values[rec->calls], value, sizeof(rec->values[0]));
+	}
+
+	rec->calls++;
+
+	return stream->write_function(stream, "[%s]", value);
+}
+
+/* Writes each value unchanged */
+static switch_status_t expand_same_callback(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data)
+{
+	int *calls = (int *) user_data;
+
+	(*calls)++;
+
+	return stream->raw_write_function(stream, (uint8_t *) value, strlen(value));
+}
+
+/* Fails every value */
+static switch_status_t expand_fail_callback(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data)
+{
+	return SWITCH_STATUS_FALSE;
+}
+
+/* Writes the first value unchanged and fails the second */
+static switch_status_t expand_fail_second_callback(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data)
+{
+	int *calls = (int *) user_data;
+
+	if (++(*calls) == 2) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return stream->raw_write_function(stream, (uint8_t *) value, strlen(value));
+}
+
 FST_CORE_BEGIN("./conf")
 {
 	FST_SUITE_BEGIN(switch_core_session)
@@ -137,6 +188,136 @@ FST_CORE_BEGIN("./conf")
 
 			switch_channel_set_variable(fst_channel, SWITCH_SIGNAL_BOND_VARIABLE, NULL);
 			switch_channel_set_variable(fst_channel, SWITCH_ORIGINATE_SIGNAL_BOND_VARIABLE, NULL);
+		}
+		FST_SESSION_END()
+
+		FST_SESSION_BEGIN(expand_variables_callback_values)
+		{
+			const char *in = "<${cbt_a}|${cbt_b}|${${cbt_n}}|${cbt_a:1}|${cbt_a:-2}|${cbt_arr[1]}|${cbt_unset}>";
+			expand_cb_record_t rec = { 0 };
+			char *plain = NULL, *out = NULL;
+
+			switch_channel_set_variable(fst_channel, "cbt_a", "abc");
+			switch_channel_set_variable_var_check(fst_channel, "cbt_b", "${cbt_a}d", SWITCH_FALSE);
+			switch_channel_set_variable(fst_channel, "cbt_n", "cbt_a");
+			switch_channel_add_variable_var_check(fst_channel, "cbt_arr", "first", SWITCH_TRUE, SWITCH_STACK_PUSH);
+			switch_channel_add_variable_var_check(fst_channel, "cbt_arr", "second", SWITCH_TRUE, SWITCH_STACK_PUSH);
+
+			plain = switch_channel_expand_variables(fst_channel, in);
+			fst_check_string_equals(plain, "<abc|abcd|abc|bc|bc|second|>");
+
+			/* each value reaches the callback after nested expansion, offset slicing and indexing; an unset variable arrives as "" */
+			out = switch_channel_expand_variables_callback(fst_channel, in, NULL, NULL, expand_bracket_callback, &rec);
+			fst_check_string_equals(out, "<[abc]|[abcd]|[abc]|[bc]|[bc]|[second]|[]>");
+
+			/* one call per substituted value: neither the template text nor the nested ${cbt_a} and ${cbt_n} reach it */
+			fst_xcheck(rec.calls == 7, "callback called once per substituted value");
+			fst_check_string_equals(rec.values[0], "abc");
+			fst_check_string_equals(rec.values[1], "abcd");
+			fst_check_string_equals(rec.values[2], "abc");
+			fst_check_string_equals(rec.values[3], "bc");
+			fst_check_string_equals(rec.values[4], "bc");
+			fst_check_string_equals(rec.values[5], "second");
+			fst_check_string_equals(rec.values[6], "");
+
+			/* the name is the resolved variable name, without :offset or [index] */
+			fst_check_string_equals(rec.names[0], "cbt_a");
+			fst_check_string_equals(rec.names[1], "cbt_b");
+			fst_check_string_equals(rec.names[2], "cbt_a");
+			fst_check_string_equals(rec.names[3], "cbt_a");
+			fst_check_string_equals(rec.names[4], "cbt_a");
+			fst_check_string_equals(rec.names[5], "cbt_arr");
+			fst_check_string_equals(rec.names[6], "cbt_unset");
+
+			if (plain != in) {
+				switch_safe_free(plain);
+			}
+
+			if (out != in) {
+				switch_safe_free(out);
+			}
+		}
+		FST_SESSION_END()
+
+		FST_SESSION_BEGIN(expand_variables_callback_unchanged)
+		{
+			const char *in = "'${cbt_a}',${cbt_unset},\"${cbt_q}\"";
+			const char *no_vars = "no variables here";
+			char *plain = NULL, *out = NULL;
+			int calls = 0;
+
+			switch_channel_set_variable(fst_channel, "cbt_a", "abc");
+			switch_channel_set_variable(fst_channel, "cbt_q", "x\"y'z");
+
+			/* a callback returning each value unchanged gives the same result as plain expansion */
+			plain = switch_channel_expand_variables(fst_channel, in);
+			out = switch_channel_expand_variables_callback(fst_channel, in, NULL, NULL, expand_same_callback, &calls);
+			fst_check_string_equals(out, plain);
+			fst_xcheck(calls == 3, "callback called for each of the three variables");
+
+			if (plain != in) {
+				switch_safe_free(plain);
+			}
+
+			if (out != in) {
+				switch_safe_free(out);
+			}
+
+			/* no variables: the input is returned as is and the callback is not called */
+			calls = 0;
+			out = switch_channel_expand_variables_callback(fst_channel, no_vars, NULL, NULL, expand_same_callback, &calls);
+			fst_xcheck(out == no_vars, "input without variables is returned as is");
+			fst_xcheck(calls == 0, "callback not called without variables");
+		}
+		FST_SESSION_END()
+
+		FST_SESSION_BEGIN(expand_variables_callback_fail)
+		{
+			char *out = NULL;
+			int calls = 0;
+
+			switch_channel_set_variable(fst_channel, "cbt_a", "abc");
+
+			/* a callback failure fails the whole expansion */
+			out = switch_channel_expand_variables_callback(fst_channel, "x ${cbt_a} y", NULL, NULL, expand_fail_callback, NULL);
+			fst_xcheck(out == NULL, "expansion fails when the callback fails");
+
+			/* a failure after an earlier value was substituted fails the expansion too, and no later value is passed */
+			out = switch_channel_expand_variables_callback(fst_channel, "${cbt_a} ${cbt_a:1} ${cbt_a}", NULL, NULL, expand_fail_second_callback, &calls);
+			fst_xcheck(out == NULL, "expansion fails when the second callback call fails");
+			fst_xcheck(calls == 2, "callback not called after it failed");
+		}
+		FST_SESSION_END()
+
+		FST_SESSION_BEGIN(expand_variables_callback_api)
+		{
+			const char *in = "<${strepoch 2020-01-01 00:00:00}>";
+			expand_cb_record_t rec = { 0 };
+			char *plain = NULL, *out = NULL, *expected = NULL;
+
+			/* an API call reaches the callback once, with the API name and the API output */
+			plain = switch_channel_expand_variables(fst_channel, in);
+			out = switch_channel_expand_variables_callback(fst_channel, in, NULL, NULL, expand_bracket_callback, &rec);
+
+			fst_xcheck(rec.calls == 1, "callback called once for the API call");
+			fst_check_string_equals(rec.names[0], "strepoch");
+			fst_xcheck(!zstr(rec.values[0]), "API output passed to the callback");
+
+			expected = switch_mprintf("<%s>", rec.values[0]);
+			fst_check_string_equals(plain, expected);
+			switch_safe_free(expected);
+
+			expected = switch_mprintf("<[%s]>", rec.values[0]);
+			fst_check_string_equals(out, expected);
+			switch_safe_free(expected);
+
+			if (plain != in) {
+				switch_safe_free(plain);
+			}
+
+			if (out != in) {
+				switch_safe_free(out);
+			}
 		}
 		FST_SESSION_END()
 	}

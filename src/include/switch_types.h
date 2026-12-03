@@ -2497,6 +2497,18 @@ typedef uint8_t * (*switch_stream_handle_read_function_t) (switch_stream_handle_
 typedef switch_status_t (*switch_stream_handle_write_function_t) (switch_stream_handle_t *handle, const char *fmt, ...);
 typedef switch_status_t (*switch_stream_handle_raw_write_function_t) (switch_stream_handle_t *handle, uint8_t *data, switch_size_t datalen);
 
+/*!
+ * \brief Callback for switch_channel_expand_variables_callback, called for each top-level ${...}, not for the recursive expansions behind it
+ * \param name the variable name, without any :offset or [index], or the API name
+ * \param value the value that would be substituted, "" if it expanded to nothing
+ * \param stream empty stream; what the callback writes to it is substituted instead of value.
+ *        Write value bytes with raw_write_function, or with write_function and a "%s" format.
+ *        The output must not contain NUL bytes; the substitution ends at the first one.
+ * \param user_data pointer to the user provided extra data
+ * \return SWITCH_STATUS_SUCCESS to substitute the stream content, anything else to fail the whole expansion
+ */
+typedef switch_status_t (*switch_expand_variables_cb_t)(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data);
+
 typedef switch_status_t (*switch_api_function_t) (_In_opt_z_ const char *cmd, _In_opt_ switch_core_session_t *session,
 												  _In_ switch_stream_handle_t *stream);
 
