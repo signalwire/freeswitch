@@ -5164,7 +5164,6 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 
 					if (pass && switch_core_session_get_partner(session, &other_session) == SWITCH_STATUS_SUCCESS) {
 						switch_channel_t *other_channel = switch_core_session_get_channel(other_session);
-						switch_core_session_message_t *msg;
 						char *remote_host = switch_rtp_get_remote_host(a_engine->rtp_session);
 						switch_port_t remote_port = switch_rtp_get_remote_port(a_engine->rtp_session);
 						char tmp[32] = "";
