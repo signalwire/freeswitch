@@ -5223,12 +5223,15 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 						switch_channel_set_flag(smh->session->channel, CF_T38_PASSTHRU);
 						switch_channel_set_flag(other_session->channel, CF_T38_PASSTHRU);
 
-						msg = switch_core_session_alloc(other_session, sizeof(*msg));
-						msg->message_id = SWITCH_MESSAGE_INDICATE_REQUEST_IMAGE_MEDIA;
-						msg->from = __FILE__;
-						msg->string_arg = switch_core_session_strdup(other_session, r_sdp);
-						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Passing T38 req to other leg.\n%s\n", r_sdp);
-						switch_core_session_queue_message(other_session, msg);
+						/* A T.38 answer completes the exchange already in progress on the partner leg. */
+						if (sdp_type == SDP_OFFER) {
+							switch_core_session_message_t *msg = switch_core_session_alloc(other_session, sizeof(*msg));
+							msg->message_id = SWITCH_MESSAGE_INDICATE_REQUEST_IMAGE_MEDIA;
+							msg->from = __FILE__;
+							msg->string_arg = switch_core_session_strdup(other_session, r_sdp);
+							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Passing T38 req to other leg.\n%s\n", r_sdp);
+							switch_core_session_queue_message(other_session, msg);
+						}
 						switch_core_session_rwunlock(other_session);
 					}
 				}
