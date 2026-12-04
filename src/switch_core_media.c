@@ -1239,6 +1239,7 @@ static const char* switch_core_media_crypto_find_key_material_candidate_end(cons
 SWITCH_DECLARE(switch_status_t) switch_core_media_add_crypto(switch_core_session_t *session, switch_secure_settings_t *ssec, switch_rtp_crypto_direction_t direction)
 {
 	unsigned char key[SWITCH_RTP_MAX_CRYPTO_LEN];
+	char keysalt_b64[SWITCH_RTP_MAX_CRYPTO_LEN + 1];	/* NUL-terminated copy of one key's base64, isolated from following key material */
 	switch_rtp_crypto_key_type_t type;
 
 	const char *p, *delimit;
@@ -1246,6 +1247,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_add_crypto(switch_core_session
 	const char *key_material_end = NULL; /* begin and end of the current key material candidate */
 	int method_len;
 	int keysalt_len;
+	switch_size_t decoded_len;
 
 	const char		*opts;
 	uint32_t	opt_field;		/* LIFETIME or MKI */
@@ -1340,11 +1342,24 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_add_crypto(switch_core_session
 			keysalt_len = key_material_end - p;
 		}
 
-		if (keysalt_len > sizeof(key)) {
+		if (keysalt_len <= 0 || (size_t) keysalt_len >= sizeof(keysalt_b64)) {
 			goto bad_keysalt_len;
 		}
 
-		switch_b64_decode(p, (char *) key, keysalt_len);
+		/* switch_b64_decode consumes its input up to the NUL terminator and ignores
+		   non-base64 bytes, so isolate this key's base64 in a terminated buffer to keep
+		   the decode from spilling into the following key material. */
+		memcpy(keysalt_b64, p, keysalt_len);
+		keysalt_b64[keysalt_len] = '\0';
+
+		decoded_len = switch_b64_decode(keysalt_b64, (char *) key, sizeof(key));
+
+		/* switch_b64_decode returns the decoded byte count plus the trailing NUL it appends.
+		   Require at least the suite's key+salt length so the copy below cannot read past the
+		   decoded bytes into uninitialized stack. */
+		if (decoded_len <= (switch_size_t) SUITES[type].keysalt_len) {
+			goto bad_keysalt_len;
+		}
 
 		if (!multiple_keys) { /* First key becomes default (used in case no MKI is found). */
 			if (direction == SWITCH_RTP_CRYPTO_SEND) {
@@ -2635,7 +2650,7 @@ static int get_rtt_red_seq(int want_seq, void *data, switch_size_t datalen, int 
 	*(buf + datalen) = '\0';
 
 	while (*buf & 0x80) {
-		if (buf + 3 > e) {
+		if (buf + 3 > e || count >= MAX_RED_FRAMES) {
 			*new_datalen = 0;
 			return 0;
 		}
@@ -2650,7 +2665,7 @@ static int get_rtt_red_seq(int want_seq, void *data, switch_size_t datalen, int 
 
 	idx = count - (seq - want_seq);
 
-	if (idx < 0) {
+	if (idx < 0 || idx >= MAX_RED_FRAMES) {
 		*new_datalen = 0;
 		return 0;
 	}
@@ -5089,7 +5104,11 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 					smh->msrp_session->secure ? "s" : "",
 					ip, smh->msrp_session->local_port, smh->msrp_session->call_id);
 
-				switch_msrp_start_client(smh->msrp_session);
+				if (zstr(smh->msrp_session->remote_path)) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "MSRP remote is passive but sent no path, not connecting\n");
+				} else {
+					switch_msrp_start_client(smh->msrp_session);
+				}
 			}
 
 			switch_core_session_start_text_thread(session);
