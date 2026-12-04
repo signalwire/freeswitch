@@ -70,6 +70,11 @@ switch_status_t mod_smpp_message_create(mod_smpp_gateway_t *gateway, switch_even
 		goto err;
 	}
 
+	if ( strlen(body) >= sizeof(msg->req.short_message) ) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unable to encode message body is too long\n");
+		goto err;
+	}
+
 	if ( mod_smpp_globals.debug || gateway->debug ) {
 		char *str = NULL;
 		switch_event_serialize(event, &str, 0);
