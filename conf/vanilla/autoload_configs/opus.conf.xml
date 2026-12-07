@@ -29,7 +29,7 @@
         <!--<param name="sprop-maxcapturerate" value="0"/>-->
 	<!-- Enable automatic bitrate variation during the call based on RTCP feedback -->
 	<!--<param name="adjust-bitrate" value="1"/>-->
-	<!-- will enforce mono even if the remote party wants stereo. must be used in conjunction with param "max-audio-channels" set to 1 in switch.conf.xml. -->
+	<!-- will enforce mono even if the remote party wants stereo: only mono implementations are registered and stereo=1 is not offered. -->
 		<param name="mono" value="0"/>
     </settings>
 </configuration>
