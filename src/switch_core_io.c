@@ -64,6 +64,526 @@ SWITCH_DECLARE(void) switch_core_gen_encoded_silence(unsigned char *data, const 
 
 }
 
+static switch_bool_t read_bug_skip(switch_core_session_t *session, switch_media_bug_t *bp, switch_bool_t check_bridge)
+{
+	if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
+		return SWITCH_TRUE;
+	}
+
+	if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
+		return SWITCH_TRUE;
+	}
+
+	if (check_bridge && !switch_channel_test_flag(session->channel, CF_BRIDGED) && switch_core_media_bug_test_flag(bp, SMBF_BRIDGE_REQ)) {
+		return SWITCH_TRUE;
+	}
+
+	return SWITCH_FALSE;
+}
+
+static switch_bool_t read_bug_finished(switch_media_bug_t *bp, switch_bool_t ok)
+{
+	return ((bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL)) || ok == SWITCH_FALSE) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+static void read_heartbeat(switch_core_session_t *session)
+{
+	switch_event_t *event;
+	switch_core_session_message_t msg = { 0 };
+
+	if (!(session->read_codec && !session->track_id && session->track_duration)) {
+		return;
+	}
+
+	if (session->read_frame_count) {
+		session->read_frame_count--;
+		return;
+	}
+
+	session->read_frame_count = (session->read_impl.samples_per_second / session->read_impl.samples_per_packet) * session->track_duration;
+
+	msg.message_id = SWITCH_MESSAGE_HEARTBEAT_EVENT;
+	msg.numeric_arg = session->track_duration;
+	switch_core_session_receive_message(session, &msg);
+
+	switch_event_create(&event, SWITCH_EVENT_SESSION_HEARTBEAT);
+	switch_channel_event_set_data(session->channel, event);
+	switch_event_fire(&event);
+}
+
+static void read_bugs_tap_native(switch_core_session_t *session, switch_frame_t *frame)
+{
+	switch_media_bug_t *bp;
+	switch_bool_t ok = SWITCH_TRUE;
+	int prune = 0;
+
+	switch_thread_rwlock_rdlock(session->bug_rwlock);
+
+	for (bp = session->bugs; bp; bp = bp->next) {
+		ok = SWITCH_TRUE;
+
+		if (read_bug_skip(session, bp, SWITCH_FALSE)) {
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_PRUNE)) {
+			prune++;
+			continue;
+		}
+
+		if (bp->ready && switch_test_flag(bp, SMBF_TAP_NATIVE_READ)) {
+			if (frame->codec && frame->codec->implementation &&
+				frame->codec->implementation->encoded_bytes_per_packet &&
+				frame->datalen != frame->codec->implementation->encoded_bytes_per_packet) {
+				switch_set_flag(frame, SFF_CNG);
+				break;
+			}
+			if (bp->callback) {
+				bp->native_read_frame = frame;
+				ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_TAP_NATIVE_READ);
+				bp->native_read_frame = NULL;
+			}
+		}
+
+		if (read_bug_finished(bp, ok)) {
+			switch_set_flag(bp, SMBF_PRUNE);
+			prune++;
+		}
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	if (prune) {
+		switch_core_media_bug_prune(session);
+	}
+}
+
+static void read_bugs_tap_native_cng(switch_core_session_t *session, switch_frame_t *frame)
+{
+	switch_media_bug_t *bp;
+	switch_bool_t ok = SWITCH_TRUE;
+	int prune = 0;
+
+	switch_thread_rwlock_rdlock(session->bug_rwlock);
+	for (bp = session->bugs; bp; bp = bp->next) {
+		ok = SWITCH_TRUE;
+
+		if (read_bug_skip(session, bp, SWITCH_FALSE)) {
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_PRUNE)) {
+			prune++;
+			continue;
+		}
+
+		if (bp->ready && frame->codec && frame->codec->implementation && frame->codec->implementation->encoded_bytes_per_packet &&
+			switch_test_flag(bp, SMBF_TAP_NATIVE_READ) && bp->callback) {
+			switch_frame_t tmp_frame = {0};
+			unsigned char data[SWITCH_RECOMMENDED_BUFFER_SIZE] = {0};
+
+			tmp_frame.codec = frame->codec;
+			tmp_frame.datalen = frame->codec->implementation->encoded_bytes_per_packet;
+			tmp_frame.samples = frame->codec->implementation->samples_per_packet;
+			tmp_frame.channels = frame->codec->implementation->number_of_channels;
+			tmp_frame.data = data;
+
+			switch_core_gen_encoded_silence(data, frame->codec->implementation, tmp_frame.datalen);
+
+			bp->native_read_frame = &tmp_frame;
+			ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_TAP_NATIVE_READ);
+			bp->native_read_frame = NULL;
+		}
+
+		if (read_bug_finished(bp, ok)) {
+			switch_set_flag(bp, SMBF_PRUNE);
+			prune++;
+		}
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	if (prune) {
+		switch_core_media_bug_prune(session);
+	}
+}
+
+static switch_bool_t read_partner_has_bugs(switch_core_session_t *session)
+{
+	switch_core_session_t *other_session = NULL;
+	switch_bool_t has_bugs = SWITCH_FALSE;
+
+	if (switch_channel_test_flag(switch_core_session_get_channel(session), CF_BRIDGED) &&
+		switch_core_session_get_partner(session, &other_session) == SWITCH_STATUS_SUCCESS) {
+		if (other_session->bugs && !switch_test_flag(other_session, SSF_MEDIA_BUG_TAP_ONLY)) {
+			has_bugs = SWITCH_TRUE;
+		}
+		switch_core_session_rwunlock(other_session);
+	}
+
+	return has_bugs;
+}
+
+static void read_check_codec_reset(switch_core_session_t *session, int need_codec)
+{
+	if (switch_test_flag(session, SSF_READ_TRANSCODE) && !need_codec && switch_core_codec_ready(session->read_codec)) {
+		switch_core_session_t *other_session;
+		const char *uuid = switch_channel_get_partner_uuid(switch_core_session_get_channel(session));
+		switch_clear_flag(session, SSF_READ_TRANSCODE);
+
+		if (uuid && (other_session = switch_core_session_locate(uuid))) {
+			switch_set_flag(other_session, SSF_READ_CODEC_RESET);
+			switch_set_flag(other_session, SSF_WRITE_CODEC_RESET);
+			switch_core_session_rwunlock(other_session);
+		}
+	}
+
+	if (switch_test_flag(session, SSF_READ_CODEC_RESET)) {
+		switch_core_codec_reset(session->read_codec);
+		switch_clear_flag(session, SSF_READ_CODEC_RESET);
+	}
+}
+
+static void read_send_resample_event(switch_core_session_t *session, int active)
+{
+	switch_core_session_message_t msg = { 0 };
+
+	msg.numeric_arg = active;
+	msg.message_id = SWITCH_MESSAGE_RESAMPLE_EVENT;
+	switch_core_session_receive_message(session, &msg);
+}
+
+static switch_status_t read_resampler_activate(switch_core_session_t *session, switch_frame_t *read_frame)
+{
+	switch_status_t status;
+
+	switch_mutex_lock(session->resample_mutex);
+
+	status = switch_resample_create(&session->read_resampler,
+									read_frame->codec->implementation->actual_samples_per_second,
+									session->read_impl.actual_samples_per_second,
+									session->read_impl.decoded_bytes_per_packet, SWITCH_RESAMPLE_QUALITY,
+									session->read_impl.number_of_channels);
+
+	switch_mutex_unlock(session->resample_mutex);
+
+	if (status != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Unable to allocate resampler\n");
+		return status;
+	}
+
+	read_send_resample_event(session, 1);
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "Activating read resampler\n");
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static void read_resampler_deactivate(switch_core_session_t *session)
+{
+	switch_mutex_lock(session->resample_mutex);
+	switch_resample_destroy(&session->read_resampler);
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "Deactivating read resampler\n");
+	switch_mutex_unlock(session->resample_mutex);
+
+	read_send_resample_event(session, 0);
+}
+
+static void read_raw_frame_copy_header(switch_core_session_t *session, switch_frame_t *read_frame)
+{
+	session->raw_read_frame.samples = session->raw_read_frame.datalen / sizeof(int16_t) / session->read_impl.number_of_channels;
+	session->raw_read_frame.channels = session->read_impl.number_of_channels;
+	session->raw_read_frame.rate = read_frame->rate;
+	session->raw_read_frame.ssrc = read_frame->ssrc;
+	session->raw_read_frame.seq = read_frame->seq;
+	session->raw_read_frame.m = read_frame->m;
+	session->raw_read_frame.payload = read_frame->payload;
+	session->raw_read_frame.flags = 0;
+	if (switch_test_flag(read_frame, SFF_PLC)) {
+		session->raw_read_frame.flags |= SFF_PLC;
+	}
+}
+
+static switch_frame_t *read_bugs_replace(switch_core_session_t *session, switch_frame_t *read_frame, int *do_bugs)
+{
+	switch_media_bug_t *bp;
+	switch_bool_t ok = SWITCH_TRUE;
+	int prune = 0;
+
+	switch_thread_rwlock_rdlock(session->bug_rwlock);
+
+	for (bp = session->bugs; bp; bp = bp->next) {
+		ok = SWITCH_TRUE;
+
+		if (read_bug_skip(session, bp, SWITCH_TRUE)) {
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_PRUNE)) {
+			prune++;
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_READ_REPLACE)) {
+			*do_bugs = 0;
+			if (bp->callback) {
+				bp->read_replace_frame_in = read_frame;
+				bp->read_replace_frame_out = read_frame;
+				bp->read_demux_frame = NULL;
+				if ((ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ_REPLACE)) == SWITCH_TRUE) {
+					read_frame = bp->read_replace_frame_out;
+				}
+			}
+		}
+
+		if (read_bug_finished(bp, ok)) {
+			switch_set_flag(bp, SMBF_PRUNE);
+			prune++;
+		}
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	if (prune) {
+		switch_core_media_bug_prune(session);
+	}
+
+	return read_frame;
+}
+
+static void read_bug_buffer_write(switch_media_bug_t *bp, switch_frame_t *read_frame)
+{
+	if (bp->read_demux_frame) {
+		uint8_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
+		int bytes = read_frame->datalen;
+		uint32_t datalen = 0;
+		uint32_t samples = bytes / 2 / bp->read_demux_frame->channels;
+
+		memcpy(data, read_frame->data, read_frame->datalen);
+		datalen = switch_unmerge_sln((int16_t *)data, samples,
+									 bp->read_demux_frame->data, samples,
+									 bp->read_demux_frame->channels) * 2 * bp->read_demux_frame->channels;
+
+		switch_buffer_write(bp->raw_read_buffer, data, datalen);
+	} else {
+		switch_buffer_write(bp->raw_read_buffer, read_frame->data, read_frame->datalen);
+	}
+}
+
+static void read_bugs_stream(switch_core_session_t *session, switch_frame_t *read_frame)
+{
+	switch_media_bug_t *bp;
+	switch_bool_t ok = SWITCH_TRUE;
+	int prune = 0;
+
+	switch_thread_rwlock_rdlock(session->bug_rwlock);
+
+	for (bp = session->bugs; bp; bp = bp->next) {
+		ok = SWITCH_TRUE;
+
+		if (read_bug_skip(session, bp, SWITCH_TRUE)) {
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_PRUNE)) {
+			prune++;
+			continue;
+		}
+
+		if (bp->ready && switch_test_flag(bp, SMBF_READ_STREAM)) {
+			switch_mutex_lock(bp->read_mutex);
+			read_bug_buffer_write(bp, read_frame);
+
+			if (bp->callback) {
+				ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ);
+			}
+			switch_mutex_unlock(bp->read_mutex);
+		}
+
+		if (read_bug_finished(bp, ok)) {
+			switch_set_flag(bp, SMBF_PRUNE);
+			prune++;
+		}
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	if (prune) {
+		switch_core_media_bug_prune(session);
+	}
+}
+
+static void read_bugs_ping(switch_core_session_t *session, switch_frame_t *frame)
+{
+	switch_media_bug_t *bp;
+	switch_bool_t ok = SWITCH_TRUE;
+	int prune = 0;
+
+	switch_thread_rwlock_rdlock(session->bug_rwlock);
+	for (bp = session->bugs; bp; bp = bp->next) {
+		ok = SWITCH_TRUE;
+
+		if (read_bug_skip(session, bp, SWITCH_TRUE)) {
+			continue;
+		}
+
+		if (switch_test_flag(bp, SMBF_PRUNE)) {
+			prune++;
+			continue;
+		}
+
+		if (bp->ready && switch_test_flag(bp, SMBF_READ_PING)) {
+			switch_mutex_lock(bp->read_mutex);
+			bp->ping_frame = frame;
+			if (bp->callback) {
+				if (bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ_PING) == SWITCH_FALSE
+					|| (bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL))) {
+					ok = SWITCH_FALSE;
+				}
+			}
+			bp->ping_frame = NULL;
+			switch_mutex_unlock(bp->read_mutex);
+		}
+
+		if (ok == SWITCH_FALSE) {
+			switch_set_flag(bp, SMBF_PRUNE);
+			prune++;
+		}
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	if (prune) {
+		switch_core_media_bug_prune(session);
+	}
+}
+
+static void read_resample(switch_core_session_t *session, switch_frame_t *read_frame)
+{
+	short *data = read_frame->data;
+
+	switch_mutex_lock(session->resample_mutex);
+	switch_resample_process(session->read_resampler, data, (int) read_frame->datalen / 2 / session->read_resampler->channels);
+	memcpy(data, session->read_resampler->to, session->read_resampler->to_len * 2 * session->read_resampler->channels);
+	read_frame->samples = session->read_resampler->to_len;
+	read_frame->channels = session->read_resampler->channels;
+	read_frame->datalen = session->read_resampler->to_len * 2 * session->read_resampler->channels;
+	read_frame->rate = session->read_resampler->to_rate;
+	switch_mutex_unlock(session->resample_mutex);
+}
+
+static switch_bool_t read_select_bug_codec(switch_core_session_t *session, switch_frame_t *read_frame, switch_codec_t **use_codec)
+{
+	switch_bool_t have_bugs;
+
+	switch_thread_rwlock_wrlock(session->bug_rwlock);
+	if (!session->bugs) {
+		switch_thread_rwlock_unlock(session->bug_rwlock);
+		return SWITCH_FALSE;
+	}
+
+	if (!switch_core_codec_ready(&session->bug_codec) && switch_core_codec_ready(read_frame->codec)) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Setting BUG Codec %s:%d\n",
+						  read_frame->codec->implementation->iananame, read_frame->codec->implementation->ianacode);
+		switch_core_codec_copy(read_frame->codec, &session->bug_codec, NULL, NULL);
+		if (!switch_core_codec_ready(&session->bug_codec)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s Error setting BUG codec %s!\n",
+							  switch_core_session_get_name(session), read_frame->codec->implementation->iananame);
+		}
+	}
+
+	if (switch_core_codec_ready(&session->bug_codec)) {
+		*use_codec = &session->bug_codec;
+	}
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	switch_thread_rwlock_wrlock(session->bug_rwlock);
+	have_bugs = session->bugs ? SWITCH_TRUE : SWITCH_FALSE;
+	switch_thread_rwlock_unlock(session->bug_rwlock);
+
+	return have_bugs;
+}
+
+static void read_mux_channels(switch_core_session_t *session)
+{
+	uint32_t rlen;
+
+	if (session->raw_read_frame.channels == session->read_impl.number_of_channels) {
+		return;
+	}
+
+	rlen = session->raw_read_frame.datalen / 2 / session->raw_read_frame.channels;
+	switch_mux_channels((int16_t *) session->raw_read_frame.data, rlen, session->raw_read_frame.channels, session->read_impl.number_of_channels);
+	session->raw_read_frame.datalen = rlen * 2 * session->read_impl.number_of_channels;
+	session->raw_read_frame.samples = session->raw_read_frame.datalen / 2;
+	session->raw_read_frame.channels = session->read_impl.number_of_channels;
+}
+
+static switch_status_t read_encode(switch_core_session_t *session, switch_frame_t *read_frame, switch_frame_t *enc_frame, int perfect,
+								   unsigned int *flag, switch_frame_t **frame)
+{
+	switch_status_t status;
+
+	session->enc_read_frame.datalen = session->enc_read_frame.buflen;
+
+	switch_assert(session->read_codec != NULL);
+	switch_assert(enc_frame != NULL);
+	switch_assert(enc_frame->data != NULL);
+	session->read_codec->cur_frame = enc_frame;
+	enc_frame->codec->cur_frame = enc_frame;
+	switch_assert(enc_frame->datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
+	switch_assert(session->enc_read_frame.datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
+	status = switch_core_codec_encode(session->read_codec,
+									  enc_frame->codec,
+									  enc_frame->data,
+									  enc_frame->datalen,
+									  session->read_impl.actual_samples_per_second,
+									  session->enc_read_frame.data, &session->enc_read_frame.datalen, &session->enc_read_frame.rate, flag);
+	switch_assert(session->enc_read_frame.datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
+
+	session->read_codec->cur_frame = NULL;
+	enc_frame->codec->cur_frame = NULL;
+	switch (status) {
+	case SWITCH_STATUS_RESAMPLE:
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Fixme 1\n");
+	case SWITCH_STATUS_SUCCESS:
+		session->enc_read_frame.samples = session->read_impl.decoded_bytes_per_packet / sizeof(int16_t) / session->read_impl.number_of_channels;
+		session->enc_read_frame.channels = session->read_impl.number_of_channels;
+		if (perfect) {
+			if (enc_frame->codec->implementation->samples_per_packet != session->read_impl.samples_per_packet) {
+				session->enc_read_frame.timestamp = 0;
+			} else {
+				session->enc_read_frame.timestamp = read_frame->timestamp;
+			}
+			session->enc_read_frame.rate = read_frame->rate;
+			session->enc_read_frame.ssrc = read_frame->ssrc;
+			session->enc_read_frame.seq = read_frame->seq;
+			session->enc_read_frame.m = read_frame->m;
+			session->enc_read_frame.payload = session->read_impl.ianacode;
+		}
+		*frame = &session->enc_read_frame;
+		break;
+	case SWITCH_STATUS_NOOP:
+		session->raw_read_frame.samples = enc_frame->codec->implementation->samples_per_packet;
+		session->raw_read_frame.channels = enc_frame->codec->implementation->number_of_channels;
+		session->raw_read_frame.timestamp = read_frame->timestamp;
+		session->raw_read_frame.payload = enc_frame->codec->implementation->ianacode;
+		session->raw_read_frame.m = read_frame->m;
+		session->raw_read_frame.ssrc = read_frame->ssrc;
+		session->raw_read_frame.seq = read_frame->seq;
+		*frame = enc_frame;
+		status = SWITCH_STATUS_SUCCESS;
+		break;
+	case SWITCH_STATUS_NOT_INITALIZED:
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Codec init error!\n");
+		*frame = NULL;
+		status = SWITCH_STATUS_GENERR;
+		break;
+	default:
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Codec %s encoder error!\n",
+						  session->read_codec->codec_interface->interface_name);
+		*frame = NULL;
+		status = SWITCH_STATUS_GENERR;
+		break;
+	}
+
+	return status;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_session_t *session, switch_frame_t **frame, switch_io_flag_t flags,
 															   int stream_id)
 {
@@ -143,24 +663,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 
 	*frame = NULL;
 
-	if (session->read_codec && !session->track_id && session->track_duration) {
-		if (session->read_frame_count == 0) {
-			switch_event_t *event;
-			switch_core_session_message_t msg = { 0 };
-
-			session->read_frame_count = (session->read_impl.samples_per_second / session->read_impl.samples_per_packet) * session->track_duration;
-
-			msg.message_id = SWITCH_MESSAGE_HEARTBEAT_EVENT;
-			msg.numeric_arg = session->track_duration;
-			switch_core_session_receive_message(session, &msg);
-
-			switch_event_create(&event, SWITCH_EVENT_SESSION_HEARTBEAT);
-			switch_channel_event_set_data(session->channel, event);
-			switch_event_fire(&event);
-		} else {
-			session->read_frame_count--;
-		}
-	}
+	read_heartbeat(session);
 
 
 	if (switch_channel_test_flag(session->channel, CF_HOLD)) {
@@ -233,53 +736,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 	}
 
 	if (session->bugs && !((*frame)->flags & SFF_CNG) && !((*frame)->flags & SFF_NOT_AUDIO)) {
-		switch_media_bug_t *bp;
-		switch_bool_t ok = SWITCH_TRUE;
-		int prune = 0;
-
-		switch_thread_rwlock_rdlock(session->bug_rwlock);
-
-		for (bp = session->bugs; bp; bp = bp->next) {
-			ok = SWITCH_TRUE;
-
-			if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
-				continue;
-			}
-
-			if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
-				continue;
-			}
-			if (switch_test_flag(bp, SMBF_PRUNE)) {
-				prune++;
-				continue;
-			}
-
-			if (bp->ready) {
-				if (switch_test_flag(bp, SMBF_TAP_NATIVE_READ)) {
-					if ((*frame)->codec && (*frame)->codec->implementation &&
-						(*frame)->codec->implementation->encoded_bytes_per_packet &&
-						(*frame)->datalen != (*frame)->codec->implementation->encoded_bytes_per_packet) {
-						switch_set_flag((*frame), SFF_CNG);
-						break;
-					}
-					if (bp->callback) {
-						bp->native_read_frame = *frame;
-						ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_TAP_NATIVE_READ);
-						bp->native_read_frame = NULL;
-					}
-				}
-			}
-
-			if ((bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL)) || ok == SWITCH_FALSE) {
-				switch_set_flag(bp, SMBF_PRUNE);
-				prune++;
-			}
-		}
-		switch_thread_rwlock_unlock(session->bug_rwlock);
-
-		if (prune) {
-			switch_core_media_bug_prune(session);
-		}
+		read_bugs_tap_native(session, *frame);
 	}
 
 	codec_impl = *(*frame)->codec->implementation;
@@ -294,63 +751,9 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 	}
 
 	if (tap_only) {
-		switch_media_bug_t *bp;
-		switch_bool_t ok = SWITCH_TRUE;
-		int prune = 0;
-
 		if (session->bugs && switch_test_flag((*frame), SFF_CNG)) {
-			switch_thread_rwlock_rdlock(session->bug_rwlock);
-			for (bp = session->bugs; bp; bp = bp->next) {
-				ok = SWITCH_TRUE;
-
-				if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
-					continue;
-				}
-				if (switch_test_flag(bp, SMBF_PRUNE)) {
-					prune++;
-					continue;
-				}
-
-				if (bp->ready && (*frame)->codec && (*frame)->codec->implementation && (*frame)->codec->implementation->encoded_bytes_per_packet) {
-					if (switch_test_flag(bp, SMBF_TAP_NATIVE_READ)) {
-						if (bp->callback) {
-							switch_frame_t tmp_frame = {0};
-							unsigned char data[SWITCH_RECOMMENDED_BUFFER_SIZE] = {0};
-
-
-							tmp_frame.codec = (*frame)->codec;
-							tmp_frame.datalen = (*frame)->codec->implementation->encoded_bytes_per_packet;
-							tmp_frame.samples = (*frame)->codec->implementation->samples_per_packet;
-							tmp_frame.channels = (*frame)->codec->implementation->number_of_channels;
-							tmp_frame.data = data;
-
-							switch_core_gen_encoded_silence(data, (*frame)->codec->implementation, tmp_frame.datalen);
-
-							bp->native_read_frame = &tmp_frame;
-							ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_TAP_NATIVE_READ);
-							bp->native_read_frame = NULL;
-						}
-					}
-				}
-
-				if ((bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL)) || ok == SWITCH_FALSE) {
-					switch_set_flag(bp, SMBF_PRUNE);
-					prune++;
-				}
-			}
-			switch_thread_rwlock_unlock(session->bug_rwlock);
-
-			if (prune) {
-				switch_core_media_bug_prune(session);
-			}
-
-
+			read_bugs_tap_native_cng(session, *frame);
 		}
-
 
 		goto done;
 	} else if (session->bugs && !need_codec) {
@@ -359,23 +762,10 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 	}
 
 	if (switch_test_flag(*frame, SFF_CNG)) {
-		if (!session->bugs && !session->plc) {
-			/* Check if other session has bugs */
-			unsigned int other_session_bugs = 0;
-			switch_core_session_t *other_session = NULL;
-			if (switch_channel_test_flag(switch_core_session_get_channel(session), CF_BRIDGED) &&
-				switch_core_session_get_partner(session, &other_session) == SWITCH_STATUS_SUCCESS) {
-				if (other_session->bugs && !switch_test_flag(other_session, SSF_MEDIA_BUG_TAP_ONLY)) {
-					other_session_bugs = 1;
-				}
-				switch_core_session_rwunlock(other_session);
-			}
-
+		if (!session->bugs && !session->plc && !read_partner_has_bugs(session)) {
 			/* Don't process CNG frame */
-			if (!other_session_bugs) {
-				status = SWITCH_STATUS_SUCCESS;
-				goto done;
-			}
+			status = SWITCH_STATUS_SUCCESS;
+			goto done;
 		}
 		is_cng = 1;
 		need_codec = 1;
@@ -385,24 +775,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 		need_codec = 0;
 	}
 
-	if (switch_test_flag(session, SSF_READ_TRANSCODE) && !need_codec && switch_core_codec_ready(session->read_codec)) {
-		switch_core_session_t *other_session;
-		const char *uuid = switch_channel_get_partner_uuid(switch_core_session_get_channel(session));
-		switch_clear_flag(session, SSF_READ_TRANSCODE);
-
-		if (uuid && (other_session = switch_core_session_locate(uuid))) {
-			switch_set_flag(other_session, SSF_READ_CODEC_RESET);
-			switch_set_flag(other_session, SSF_READ_CODEC_RESET);
-			switch_set_flag(other_session, SSF_WRITE_CODEC_RESET);
-			switch_core_session_rwunlock(other_session);
-		}
-	}
-
-	if (switch_test_flag(session, SSF_READ_CODEC_RESET)) {
-		switch_core_codec_reset(session->read_codec);
-		switch_clear_flag(session, SSF_READ_CODEC_RESET);
-	}
-
+	read_check_codec_reset(session, need_codec);
 
 	if (status == SWITCH_STATUS_SUCCESS && need_codec) {
 		switch_frame_t *enc_frame, *read_frame = *frame;
@@ -437,34 +810,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 				status = SWITCH_STATUS_SUCCESS;
 			} else {
 				switch_codec_t *use_codec = read_frame->codec;
-				if (do_bugs) {
-					switch_thread_rwlock_wrlock(session->bug_rwlock);
-					if (!session->bugs) {
-						switch_thread_rwlock_unlock(session->bug_rwlock);
-						goto done;
-					}
-
-					if (!switch_core_codec_ready(&session->bug_codec) && switch_core_codec_ready(read_frame->codec)) {
-						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Setting BUG Codec %s:%d\n",
-										  read_frame->codec->implementation->iananame, read_frame->codec->implementation->ianacode);
-						switch_core_codec_copy(read_frame->codec, &session->bug_codec, NULL, NULL);
-						if (!switch_core_codec_ready(&session->bug_codec)) {
-							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s Error setting BUG codec %s!\n",
-											  switch_core_session_get_name(session), read_frame->codec->implementation->iananame);
-						}
-					}
-
-					if (switch_core_codec_ready(&session->bug_codec)) {
-						use_codec = &session->bug_codec;
-					}
-					switch_thread_rwlock_unlock(session->bug_rwlock);
-
-					switch_thread_rwlock_wrlock(session->bug_rwlock);
-					if (!session->bugs) {
-						do_bugs = 0;
-					}
-					switch_thread_rwlock_unlock(session->bug_rwlock);
-					if (!do_bugs) goto done;
+				if (do_bugs && !read_select_bug_codec(session, read_frame, &use_codec)) {
+					goto done;
 				}
 
 				if (!switch_test_flag(read_frame->codec, SWITCH_CODEC_FLAG_HAS_PLC) &&
@@ -534,75 +881,30 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 				status = SWITCH_STATUS_RESAMPLE;
 			}
 
-			/* mux or demux to match */
-			if (session->raw_read_frame.channels != session->read_impl.number_of_channels) {
-				uint32_t rlen = session->raw_read_frame.datalen / 2 / session->raw_read_frame.channels;
-				switch_mux_channels((int16_t *) session->raw_read_frame.data, rlen, session->raw_read_frame.channels, session->read_impl.number_of_channels);
-				session->raw_read_frame.datalen = rlen * 2 * session->read_impl.number_of_channels;
-				session->raw_read_frame.samples = session->raw_read_frame.datalen / 2;
-				session->raw_read_frame.channels = session->read_impl.number_of_channels;
-			}
+			read_mux_channels(session);
 
 
 			switch (status) {
 			case SWITCH_STATUS_RESAMPLE:
 				if (!session->read_resampler) {
-					switch_mutex_lock(session->resample_mutex);
-
-					status = switch_resample_create(&session->read_resampler,
-													read_frame->codec->implementation->actual_samples_per_second,
-													session->read_impl.actual_samples_per_second,
-													session->read_impl.decoded_bytes_per_packet, SWITCH_RESAMPLE_QUALITY,
-													session->read_impl.number_of_channels);
-
-					switch_mutex_unlock(session->resample_mutex);
-
-					if (status != SWITCH_STATUS_SUCCESS) {
-						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Unable to allocate resampler\n");
+					if (read_resampler_activate(session, read_frame) != SWITCH_STATUS_SUCCESS) {
 						status = SWITCH_STATUS_FALSE;
 						goto done;
-					} else {
-						switch_core_session_message_t msg = { 0 };
-						msg.numeric_arg = 1;
-						msg.message_id = SWITCH_MESSAGE_RESAMPLE_EVENT;
-						switch_core_session_receive_message(session, &msg);
-
-						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "Activating read resampler\n");
 					}
+					status = SWITCH_STATUS_SUCCESS;
 				}
 			case SWITCH_STATUS_SUCCESS:
-				session->raw_read_frame.samples = session->raw_read_frame.datalen / sizeof(int16_t) / session->read_impl.number_of_channels;
-				session->raw_read_frame.channels = session->read_impl.number_of_channels;
-				session->raw_read_frame.rate = read_frame->rate;
+				read_raw_frame_copy_header(session, read_frame);
 				if (read_frame->codec->implementation->samples_per_packet != session->read_impl.samples_per_packet) {
 					session->raw_read_frame.timestamp = 0;
 				} else {
 					session->raw_read_frame.timestamp = read_frame->timestamp;
 				}
-				session->raw_read_frame.ssrc = read_frame->ssrc;
-				session->raw_read_frame.seq = read_frame->seq;
-				session->raw_read_frame.m = read_frame->m;
-				session->raw_read_frame.payload = read_frame->payload;
-				session->raw_read_frame.flags = 0;
-				if (switch_test_flag(read_frame, SFF_PLC)) {
-					session->raw_read_frame.flags |= SFF_PLC;
-				}
 				read_frame = &session->raw_read_frame;
 				break;
 			case SWITCH_STATUS_NOOP:
 				if (session->read_resampler) {
-					switch_mutex_lock(session->resample_mutex);
-					switch_resample_destroy(&session->read_resampler);
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_NOTICE, "Deactivating read resampler\n");
-					switch_mutex_unlock(session->resample_mutex);
-
-					{
-						switch_core_session_message_t msg = { 0 };
-						msg.numeric_arg = 0;
-						msg.message_id = SWITCH_MESSAGE_RESAMPLE_EVENT;
-						switch_core_session_receive_message(session, &msg);
-					}
-
+					read_resampler_deactivate(session);
 				}
 
 				status = SWITCH_STATUS_SUCCESS;
@@ -610,18 +912,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 			case SWITCH_STATUS_BREAK:
 				memset(session->raw_read_frame.data, 255, read_frame->codec->implementation->decoded_bytes_per_packet);
 				session->raw_read_frame.datalen = read_frame->codec->implementation->decoded_bytes_per_packet;
-				session->raw_read_frame.samples = session->raw_read_frame.datalen / sizeof(int16_t) / session->read_impl.number_of_channels;
-				session->raw_read_frame.channels = session->read_impl.number_of_channels;
+				read_raw_frame_copy_header(session, read_frame);
 				session->raw_read_frame.timestamp = read_frame->timestamp;
-				session->raw_read_frame.rate = read_frame->rate;
-				session->raw_read_frame.ssrc = read_frame->ssrc;
-				session->raw_read_frame.seq = read_frame->seq;
-				session->raw_read_frame.m = read_frame->m;
-				session->raw_read_frame.payload = read_frame->payload;
-				session->raw_read_frame.flags = 0;
-				if (switch_test_flag(read_frame, SFF_PLC)) {
-					session->raw_read_frame.flags |= SFF_PLC;
-				}
 
 				read_frame = &session->raw_read_frame;
 				status = SWITCH_STATUS_SUCCESS;
@@ -647,115 +939,11 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 		}
 
 		if (session->bugs) {
-			switch_media_bug_t *bp;
-			switch_bool_t ok = SWITCH_TRUE;
-			int prune = 0;
-			switch_thread_rwlock_rdlock(session->bug_rwlock);
-
-			for (bp = session->bugs; bp; bp = bp->next) {
-				ok = SWITCH_TRUE;
-
-				if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_BRIDGED) && switch_core_media_bug_test_flag(bp, SMBF_BRIDGE_REQ)) {
-					continue;
-				}
-
-				if (switch_test_flag(bp, SMBF_PRUNE)) {
-					prune++;
-					continue;
-				}
-
-				if (switch_test_flag(bp, SMBF_READ_REPLACE)) {
-					do_bugs = 0;
-					if (bp->callback) {
-						bp->read_replace_frame_in = read_frame;
-						bp->read_replace_frame_out = read_frame;
-						bp->read_demux_frame = NULL;
-						if ((ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ_REPLACE)) == SWITCH_TRUE) {
-							read_frame = bp->read_replace_frame_out;
-						}
-					}
-				}
-
-				if ((bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL)) || ok == SWITCH_FALSE) {
-					switch_set_flag(bp, SMBF_PRUNE);
-					prune++;
-				}
-
-
-			}
-			switch_thread_rwlock_unlock(session->bug_rwlock);
-			if (prune) {
-				switch_core_media_bug_prune(session);
-			}
+			read_frame = read_bugs_replace(session, read_frame, &do_bugs);
 		}
 
 		if (session->bugs) {
-			switch_media_bug_t *bp;
-			switch_bool_t ok = SWITCH_TRUE;
-			int prune = 0;
-			switch_thread_rwlock_rdlock(session->bug_rwlock);
-
-			for (bp = session->bugs; bp; bp = bp->next) {
-				ok = SWITCH_TRUE;
-
-				if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_BRIDGED) && switch_core_media_bug_test_flag(bp, SMBF_BRIDGE_REQ)) {
-					continue;
-				}
-
-				if (switch_test_flag(bp, SMBF_PRUNE)) {
-					prune++;
-					continue;
-				}
-
-				if (bp->ready && switch_test_flag(bp, SMBF_READ_STREAM)) {
-					switch_mutex_lock(bp->read_mutex);
-					if (bp->read_demux_frame) {
-						uint8_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
-						int bytes = read_frame->datalen;
-						uint32_t datalen = 0;
-						uint32_t samples = bytes / 2 / bp->read_demux_frame->channels;
-
-						memcpy(data, read_frame->data, read_frame->datalen);
-						datalen = switch_unmerge_sln((int16_t *)data, samples,
-													 bp->read_demux_frame->data, samples,
-													 bp->read_demux_frame->channels) * 2 * bp->read_demux_frame->channels;
-
-						switch_buffer_write(bp->raw_read_buffer, data, datalen);
-					} else {
-						switch_buffer_write(bp->raw_read_buffer, read_frame->data, read_frame->datalen);
-					}
-
-					if (bp->callback) {
-						ok = bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ);
-					}
-					switch_mutex_unlock(bp->read_mutex);
-				}
-
-				if ((bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL)) || ok == SWITCH_FALSE) {
-					switch_set_flag(bp, SMBF_PRUNE);
-					prune++;
-				}
-			}
-			switch_thread_rwlock_unlock(session->bug_rwlock);
-			if (prune) {
-				switch_core_media_bug_prune(session);
-			}
+			read_bugs_stream(session, read_frame);
 		}
 
 		if (do_bugs) {
@@ -764,15 +952,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 
 		if (session->read_codec) {
 			if (session->read_resampler) {
-				short *data = read_frame->data;
-				switch_mutex_lock(session->resample_mutex);
-				switch_resample_process(session->read_resampler, data, (int) read_frame->datalen / 2 / session->read_resampler->channels);
-				memcpy(data, session->read_resampler->to, session->read_resampler->to_len * 2 * session->read_resampler->channels);
-				read_frame->samples = session->read_resampler->to_len;
-				read_frame->channels = session->read_resampler->channels;
-				read_frame->datalen = session->read_resampler->to_len * 2 * session->read_resampler->channels;
-				read_frame->rate = session->read_resampler->to_rate;
-				switch_mutex_unlock(session->resample_mutex);
+				read_resample(session, read_frame);
 			}
 
 			if (read_frame->datalen == session->read_impl.decoded_bytes_per_packet) {
@@ -803,68 +983,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 					session->raw_read_frame.rate = session->read_impl.actual_samples_per_second;
 					enc_frame = &session->raw_read_frame;
 				}
-				session->enc_read_frame.datalen = session->enc_read_frame.buflen;
-
-				switch_assert(session->read_codec != NULL);
-				switch_assert(enc_frame != NULL);
-				switch_assert(enc_frame->data != NULL);
-				session->read_codec->cur_frame = enc_frame;
-				enc_frame->codec->cur_frame = enc_frame;
-				switch_assert(enc_frame->datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
-				switch_assert(session->enc_read_frame.datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
-				status = switch_core_codec_encode(session->read_codec,
-												  enc_frame->codec,
-												  enc_frame->data,
-												  enc_frame->datalen,
-												  session->read_impl.actual_samples_per_second,
-												  session->enc_read_frame.data, &session->enc_read_frame.datalen, &session->enc_read_frame.rate, &flag);
-				switch_assert(session->enc_read_frame.datalen <= SWITCH_RECOMMENDED_BUFFER_SIZE);
-
-				session->read_codec->cur_frame = NULL;
-				enc_frame->codec->cur_frame = NULL;
-				switch (status) {
-				case SWITCH_STATUS_RESAMPLE:
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Fixme 1\n");
-				case SWITCH_STATUS_SUCCESS:
-					session->enc_read_frame.samples = session->read_impl.decoded_bytes_per_packet / sizeof(int16_t) / session->read_impl.number_of_channels;
-					session->enc_read_frame.channels = session->read_impl.number_of_channels;
-					if (perfect) {
-						if (enc_frame->codec->implementation->samples_per_packet != session->read_impl.samples_per_packet) {
-							session->enc_read_frame.timestamp = 0;
-						} else {
-							session->enc_read_frame.timestamp = read_frame->timestamp;
-						}
-						session->enc_read_frame.rate = read_frame->rate;
-						session->enc_read_frame.ssrc = read_frame->ssrc;
-						session->enc_read_frame.seq = read_frame->seq;
-						session->enc_read_frame.m = read_frame->m;
-						session->enc_read_frame.payload = session->read_impl.ianacode;
-					}
-					*frame = &session->enc_read_frame;
-					break;
-				case SWITCH_STATUS_NOOP:
-					session->raw_read_frame.samples = enc_frame->codec->implementation->samples_per_packet;
-					session->raw_read_frame.channels = enc_frame->codec->implementation->number_of_channels;
-					session->raw_read_frame.timestamp = read_frame->timestamp;
-					session->raw_read_frame.payload = enc_frame->codec->implementation->ianacode;
-					session->raw_read_frame.m = read_frame->m;
-					session->raw_read_frame.ssrc = read_frame->ssrc;
-					session->raw_read_frame.seq = read_frame->seq;
-					*frame = enc_frame;
-					status = SWITCH_STATUS_SUCCESS;
-					break;
-				case SWITCH_STATUS_NOT_INITALIZED:
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Codec init error!\n");
-					*frame = NULL;
-					status = SWITCH_STATUS_GENERR;
-					break;
-				default:
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Codec %s encoder error!\n",
-									  session->read_codec->codec_interface->interface_name);
-					*frame = NULL;
-					status = SWITCH_STATUS_GENERR;
-					break;
-				}
+				status = read_encode(session, read_frame, enc_frame, perfect, &flag, frame);
 			} else {
 				goto top;
 			}
@@ -879,52 +998,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 			switch_set_flag((*frame), SFF_CNG);
 		}
 		if (session->bugs) {
-			switch_media_bug_t *bp;
-			switch_bool_t ok = SWITCH_TRUE;
-			int prune = 0;
-			switch_thread_rwlock_rdlock(session->bug_rwlock);
-			for (bp = session->bugs; bp; bp = bp->next) {
-				ok = SWITCH_TRUE;
-
-				if (switch_core_media_bug_test_flag(bp, SMBF_PAUSE) || (switch_channel_test_flag(session->channel, CF_PAUSE_BUGS) && !switch_core_media_bug_test_flag(bp, SMBF_NO_PAUSE))) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_ANSWERED) && switch_core_media_bug_test_flag(bp, SMBF_ANSWER_REQ)) {
-					continue;
-				}
-
-				if (!switch_channel_test_flag(session->channel, CF_BRIDGED) && switch_core_media_bug_test_flag(bp, SMBF_BRIDGE_REQ)) {
-					continue;
-				}
-
-				if (switch_test_flag(bp, SMBF_PRUNE)) {
-					prune++;
-					continue;
-				}
-
-				if (bp->ready && switch_test_flag(bp, SMBF_READ_PING)) {
-					switch_mutex_lock(bp->read_mutex);
-					bp->ping_frame = *frame;
-					if (bp->callback) {
-						if (bp->callback(bp, bp->user_data, SWITCH_ABC_TYPE_READ_PING) == SWITCH_FALSE
-							|| (bp->stop_time && bp->stop_time <= switch_epoch_time_now(NULL))) {
-							ok = SWITCH_FALSE;
-						}
-					}
-					bp->ping_frame = NULL;;
-					switch_mutex_unlock(bp->read_mutex);
-				}
-
-				if (ok == SWITCH_FALSE) {
-					switch_set_flag(bp, SMBF_PRUNE);
-					prune++;
-				}
-			}
-			switch_thread_rwlock_unlock(session->bug_rwlock);
-			if (prune) {
-				switch_core_media_bug_prune(session);
-			}
+			read_bugs_ping(session, *frame);
 		}
 	}
 
