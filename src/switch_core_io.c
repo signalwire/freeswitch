@@ -69,7 +69,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 {
 	switch_io_event_hook_read_frame_t *ptr;
 	switch_status_t status = SWITCH_STATUS_FALSE;
-	int need_codec, perfect, do_bugs = 0, do_resample = 0, is_cng = 0, tap_only = 0;
+	int need_codec, perfect, do_bugs = 0, do_resample = 0, is_cng = 0, tap_only = 0, decode_failed = 0;
 	switch_codec_implementation_t codec_impl;
 	unsigned int flag = 0;
 	int i;
@@ -635,12 +635,15 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 
 				if (++session->decoder_errors < 10) {
 					status = SWITCH_STATUS_SUCCESS;
+					decode_failed = 1;
 				} else {
 					goto done;
 				}
 			}
 
-			session->decoder_errors = 0;
+			if (!decode_failed) {
+				session->decoder_errors = 0;
+			}
 		}
 
 		if (session->bugs) {
