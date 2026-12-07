@@ -3941,6 +3941,25 @@ static int dtls_ok(switch_core_session_t *session)
 	return switch_channel_test_flag(session->channel, CF_DTLS_OK);
 }
 
+static int sdp_has_dtls_fingerprint(sdp_session_t *sdp, sdp_media_t *m)
+{
+	sdp_attribute_t *attr;
+
+	for (attr = m->m_attributes; attr; attr = attr->a_next) {
+		if (!zstr(attr->a_name) && !strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
+			return 1;
+		}
+	}
+
+	for (attr = sdp->sdp_attributes; attr; attr = attr->a_next) {
+		if (!zstr(attr->a_name) && !strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 #ifdef _MSC_VER
 /* remove this if the break is removed from the following for loop which causes unreachable code loop */
 /* for (i = 0; i < engine->cand_acl_count; i++) { */
@@ -5479,13 +5498,8 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 			}
 
 
-			if (switch_rtp_has_dtls() && dtls_ok(session)) {
-				for (attr = m->m_attributes; attr; attr = attr->a_next) {
-
-					if (!strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
-						got_crypto = 1;
-					}
-				}
+			if (switch_rtp_has_dtls() && dtls_ok(session) && sdp_has_dtls_fingerprint(sdp, m)) {
+				got_crypto = 1;
 			}
 
 			skip_rtcp = 0;
@@ -6253,12 +6267,8 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 
 			for (map = m->m_rtpmaps; map; map = map->rm_next) {
 
-				if (switch_rtp_has_dtls() && dtls_ok(session)) {
-					for (attr = m->m_attributes; attr; attr = attr->a_next) {
-						if (!strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
-							got_video_crypto = 1;
-						}
-					}
+				if (switch_rtp_has_dtls() && dtls_ok(session) && sdp_has_dtls_fingerprint(sdp, m)) {
+					got_video_crypto = 1;
 				}
 
 				if (!(rm_encoding = map->rm_encoding)) {
