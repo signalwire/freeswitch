@@ -299,6 +299,8 @@ libs/miniupnpc-*/
 libs/miniupnpc-*.zip
 libs/libnatpmp-*/
 libs/libnatpmp-*.zip
+libs/libsrtp-*/
+libs/libsrtp-*.zip
 libs/SharpZipLib.*/
 libs/SharpZipLib.*.nupkg
 libs/nasm-*/
@@ -321,6 +323,7 @@ src/mod/formats/mod_sndfile/test/test_sndfile_conf
 # unlinks them, but libsndfile also writes a ._<uuid>.sd2 resource fork that nothing
 # removes, and a failing run leaves the lot behind.
 src/mod/formats/mod_sndfile/test/*-*-*-*-*
+src/mod/event_handlers/mod_cdr_sqlite/test/test_mod_cdr_sqlite
 src/mod/*/*/test/*.log
 src/mod/*/*/test/*.trs
 src/mod/*/*/test/[0-9]*/*
