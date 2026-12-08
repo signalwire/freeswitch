@@ -201,14 +201,23 @@ int main(int argc, char *argv[])
 		}
 	} else if (input) {
 		int fd = open(input, O_RDONLY);
+		ssize_t r;
 
 		if (fd== -1) {
 			fprintf(stderr, "Error opening file %s\n", input);
 			goto end;
 		}
 
-		len = read(fd, txtbuf, sizeof(txtbuf) - 1);
+		r = read(fd, txtbuf, sizeof(txtbuf) - 1);
 		close(fd);
+
+		/* len is unsigned: assigning -1 to it made it huge */
+		if (r < 0) {
+			fprintf(stderr, "Error reading file %s: %s\n", input, strerror(errno));
+			goto end;
+		}
+
+		len = (switch_size_t) r;
 	}
 
 	if (len > 0) {
