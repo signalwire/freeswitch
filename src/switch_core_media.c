@@ -2651,8 +2651,9 @@ static int get_rtt_red_seq(int want_seq, void *data, switch_size_t datalen, int 
 	*(buf + datalen) = '\0';
 
 	while (*buf & 0x80) {
-		if (buf + 3 > e || count >= MAX_RED_FRAMES) {
+		if (e - buf < 4 || count >= MAX_RED_FRAMES) {
 			*new_datalen = 0;
+
 			return 0;
 		}
 
@@ -2662,22 +2663,43 @@ static int get_rtt_red_seq(int want_seq, void *data, switch_size_t datalen, int 
 		count++;
 	}
 
+	/* the primary block header */
+	if (buf >= e) {
+		*new_datalen = 0;
+
+		return 0;
+	}
+
 	buf++;
 
 	idx = count - (seq - want_seq);
 
 	if (idx < 0 || idx >= MAX_RED_FRAMES) {
 		*new_datalen = 0;
+
 		return 0;
 	}
 
 	if (!len[idx]) {
 		*new_datalen = len[idx];
+
 		return 0;
 	}
 
 	for(x = 0; x < idx; x++) {
+		if (len[x] > e - buf) {
+			*new_datalen = 0;
+
+			return 0;
+		}
+
 		buf += len[x];
+	}
+
+	if (len[idx] > e - buf) {
+		*new_datalen = 0;
+
+		return 0;
 	}
 
 	*new_datalen = len[idx];
@@ -2701,8 +2723,9 @@ static void *get_rtt_payload(void *data, switch_size_t datalen, switch_payload_t
 	*red_level = 1;
 
 	while (*buf & 0x80) {
-		if (buf + 3 > e) {
+		if (e - buf < 4) {
 			*new_datalen = 0;
+
 			return NULL;
 		}
 		count++;
@@ -2713,14 +2736,16 @@ static void *get_rtt_payload(void *data, switch_size_t datalen, switch_payload_t
 		bytes += len;
 	}
 
+	/* the redundant data and the primary's 1-byte header */
+	if (bytes + 1 > e - buf) {
+		*new_datalen = 0;
+
+		return NULL;
+	}
+
 	*new_datalen = datalen - bytes - 1 - (count *4);
 	*new_payload = pt;
 	buf += bytes + 1;
-
-	if (buf > e) {
-		*new_datalen = 0;
-		return NULL;
-	}
 
 	return buf;
 }
@@ -3263,7 +3288,9 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_read_frame(switch_core_session
 
 				for (i = 1; i < 3; i++) {
 					switch_frame_t frame = { 0 };
-					uint8_t buf[SWITCH_RTP_MAX_BUF_LEN];
+					/* one byte past the largest body, for the terminator get_rtt_red_seq() writes after it */
+					uint8_t buf[SWITCH_RTP_MAX_BUF_LEN + 1];
+
 					frame.data = buf;
 					frame.buflen = sizeof(buf);
 
