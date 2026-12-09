@@ -481,6 +481,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 					status = SWITCH_STATUS_SUCCESS;
 				} else {
 					switch_codec_t *codec = use_codec;
+					switch_bool_t missing_packet = switch_test_flag(read_frame, SFF_PLC) ? SWITCH_TRUE : SWITCH_FALSE;
 
 					switch_thread_rwlock_rdlock(session->bug_rwlock);
 
@@ -502,6 +503,14 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 													  session->read_impl.actual_samples_per_second,
 													  session->raw_read_frame.data, &session->raw_read_frame.datalen, &session->raw_read_frame.rate,
 													  &read_frame->flags);
+
+					/* With do_bugs this decode is only for the media bugs: unless one of them replaces the frame,
+					 * the frame is returned as it was read and decoded again where it is written (a bridge to a
+					 * leg of another codec). A codec that conceals a missing packet clears SFF_PLC, and without it
+					 * that second decoder decodes the frame's stale payload as if it had arrived. */
+					if (do_bugs && missing_packet) {
+						switch_set_flag(read_frame, SFF_PLC);
+					}
 
 					if (status == SWITCH_STATUS_NOT_INITALIZED) {
 						switch_thread_rwlock_unlock(session->bug_rwlock);
