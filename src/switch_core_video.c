@@ -2518,11 +2518,15 @@ SWITCH_DECLARE(switch_image_t *) switch_img_read_png(const char* file_name, swit
 	/* open file and test for it being a png */
 	fp = fopen(file_name, "rb");
 	if (!fp) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "File %s could not be opened for reading\n", file_name);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "File %s could not be opened for reading: %s\n", file_name, strerror(errno));
 		goto end;
 	}
 
-	fread(header, 1, 8, fp);
+	if (fread(header, 1, 8, fp) != 8) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "File %s is too short or unreadable\n", file_name);
+		goto end;
+	}
+
 	if (png_sig_cmp(header, 0, 8)) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "File %s is not recognized as a PNG file\n", file_name);
 		goto end;
@@ -3042,7 +3046,11 @@ end:
 
 	switch_safe_free(buffer);
 	switch_safe_free(row_pointers);
-	fclose(fp);
+	/* fp is NULL when fopen failed; the final flush happens in fclose, so check it */
+	if (fp && fclose(fp) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "File %s could not be written: %s\n", file_name, strerror(errno));
+		status = SWITCH_STATUS_FALSE;
+	}
 	png_destroy_write_struct(&png_ptr, &info_ptr);
 
 	return status;
