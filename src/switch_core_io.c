@@ -289,6 +289,12 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 		tap_only = 0;
 	}
 
+	if (!need_codec && switch_channel_test_flag(session->channel, CF_FORCE_DECODE) &&
+		switch_test_flag((*frame)->codec, SWITCH_CODEC_FLAG_HAS_PLC)) {
+		need_codec = TRUE;
+		tap_only = 0;
+	}
+
 	if (codec_impl.actual_samples_per_second != session->read_impl.actual_samples_per_second) {
 		do_resample = 1;
 	}
