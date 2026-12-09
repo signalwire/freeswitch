@@ -6332,7 +6332,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 			rtp_session->last_media = switch_micro_time_now();
 		}
 
-		if ((*b >= 20) && (*b <= 64)) {
+		/* RFC 7983 demux: first byte 20..63 is DTLS; 64..79 is TURN ChannelData */
+		if ((*b >= 20) && (*b <= 63)) {
 			switch_mutex_lock(rtp_session->ice_mutex);
 			if (rtp_session->dtls) {
 				rtp_session->dtls->bytes = *bytes;
@@ -7621,7 +7622,8 @@ static switch_status_t read_rtcp_packet(switch_rtp_t *rtp_session, switch_size_t
 			*bytes = 0;
 		}
 
-		if (*bytes && (*b >= 20) && (*b <= 64)) {
+		/* RFC 7983 demux: first byte 20..63 is DTLS; 64..79 is TURN ChannelData */
+		if (*bytes && (*b >= 20) && (*b <= 63)) {
 			rtp_session->rtcp_dtls->bytes = *bytes;
 			rtp_session->rtcp_dtls->data = (void *) rtp_session->rtcp_recv_msg_p;
 		} else {
