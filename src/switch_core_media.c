@@ -354,6 +354,26 @@ static inline switch_media_flow_t sdp_media_flow(unsigned in)
 	return SWITCH_MEDIA_FLOW_SENDRECV;
 }
 
+static switch_bool_t is_null_addr(const char *ip)
+{
+	unsigned char addr[16] = { 0 };
+	static const unsigned char null_addr[16] = { 0 };
+
+	if (zstr(ip)) {
+		return SWITCH_FALSE;
+	}
+
+	if (!strcmp(ip, "0.0.0.0")) {
+		return SWITCH_TRUE;
+	}
+
+	if (strchr(ip, ':') && switch_inet_pton(AF_INET6, ip, addr) == 1 && !memcmp(addr, null_addr, sizeof(addr))) {
+		return SWITCH_TRUE;
+	}
+
+	return SWITCH_FALSE;
+}
+
 static int get_channels(const char *name, int dft)
 {
 
@@ -4962,7 +4982,7 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 	check_ice(smh, SWITCH_MEDIA_TYPE_VIDEO, sdp, NULL);
 	check_ice(smh, SWITCH_MEDIA_TYPE_TEXT, sdp, NULL);
 
-	if ((sdp->sdp_connection && sdp->sdp_connection->c_address && !strcmp(sdp->sdp_connection->c_address, "0.0.0.0"))) {
+	if ((sdp->sdp_connection && sdp->sdp_connection->c_address && is_null_addr(sdp->sdp_connection->c_address))) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "RFC2543 from March 1999 called; They want their 0.0.0.0 hold method back.....\n");
 		sendonly = 2;			/* global sendonly always wins */
 	}
@@ -5295,7 +5315,7 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 				}
 			}
 
-			if (!sendonly && m->m_connections && m->m_connections->c_address && !strcmp(m->m_connections->c_address, "0.0.0.0")) {
+			if (!sendonly && m->m_connections && m->m_connections->c_address && is_null_addr(m->m_connections->c_address)) {
 				sendonly = 1;
 			}
 
@@ -8023,8 +8043,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_proxy_remote_addr(switch_core_
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Remote address:port [%s:%d] has not changed.\n",
 							  a_engine->cur_payload_map->remote_sdp_ip, a_engine->cur_payload_map->remote_sdp_port);
 			switch_goto_status(SWITCH_STATUS_BREAK, end);
-		} else if (remote_host && ( (strcmp(remote_host, "0.0.0.0") == 0) ||
-									(strcmp(a_engine->cur_payload_map->remote_sdp_ip, "0.0.0.0") == 0))) {
+		} else if (remote_host && (is_null_addr(remote_host) ||
+									is_null_addr(a_engine->cur_payload_map->remote_sdp_ip))) {
 
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
 							  "Remote address changed from [%s] to [%s]. Ignoring...\n",
