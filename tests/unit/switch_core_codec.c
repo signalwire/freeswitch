@@ -165,6 +165,32 @@ FST_CORE_BEGIN("./conf")
 		}
 		FST_TEST_END()
 
+		FST_TEST_BEGIN(test_mod_opus_plc_on_new_decoder)
+		{
+			/* A decoder that has decoded nothing yet is asked to conceal a missing packet, with the buffer the core
+			   hands every decode: it makes up one packet, not as much audio as the buffer holds */
+			unsigned char missing[1] = { 0 };
+			signed char outbuf[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
+			uint32_t decoded_len = sizeof(outbuf);
+			uint32_t decoded_rate = 48000;
+			unsigned int flags = SFF_PLC;
+			switch_codec_t codec = { 0 };
+			switch_codec_settings_t codec_settings = { { 0 } };
+			switch_status_t status;
+
+			status = switch_core_codec_init(&codec, "OPUS", "mod_opus", NULL, 48000, 20, 1,
+											SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE, &codec_settings, fst_pool);
+			fst_requires(status == SWITCH_STATUS_SUCCESS);
+
+			status = switch_core_codec_decode(&codec, NULL, missing, 0, 48000, outbuf, &decoded_len, &decoded_rate, &flags);
+			fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(decoded_len, codec.implementation->decoded_bytes_per_packet);
+			fst_check(!(flags & SFF_PLC));
+
+			switch_core_codec_destroy(&codec);
+		}
+		FST_TEST_END()
+
 		FST_SESSION_BEGIN(test_read_frame_keeps_plc_for_media_bug)
 		{
 			/* FST_SESSION_BEGIN records the session, so it has a media bug, and with the read codec set to the frame's
