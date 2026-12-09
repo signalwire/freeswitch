@@ -8,12 +8,16 @@
 use Data::Dumper;
 use LWP::Simple;
 
-# http://www.infiltrated.net/voipabuse/addresses.txt
-# http://www.infiltrated.net/voipabuse/netblocks.txt
+# infiltrated.net no longer serves its VoIP abuse lists. The addresses now come
+# from NetAPI: IPs that attacked its honeypot sensors in the last 48 hours,
+# rebuilt every hour (CC BY 4.0, https://netapi.com/compromised-ips/).
+# Only the SIP attackers (scans, password guessing, toll fraud):
+#   https://netapi.com/api2/?method=compromised&dataset_type=ip&threat=sip-scan,sip-bruteforce,sip-call-attempt
+# Fetching over HTTPS needs LWP::Protocol::https.
 
-
-my @addresses = split(/\n/, get("http://www.infiltrated.net/voipabuse/addresses.txt"));
-my @netblocks = split(/\n/, get("http://www.infiltrated.net/voipabuse/netblocks.txt"));
+my @addresses = split(/\n/, get("https://netapi.com/api2/netapi-compromised-ips.txt"));
+# No netblock source any more; the list stays, empty, for configurations that use it.
+my @netblocks = ();
 
 print "<list name=\"voip-abuse-addresses\" default=\"deny\">\n";
 foreach $addr (@addresses) {
