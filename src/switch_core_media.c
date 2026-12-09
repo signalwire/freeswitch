@@ -354,6 +354,28 @@ static inline switch_media_flow_t sdp_media_flow(unsigned in)
 	return SWITCH_MEDIA_FLOW_SENDRECV;
 }
 
+static switch_bool_t codec_has_channels(const char *iananame, uint32_t channels)
+{
+	switch_codec_interface_t *codec_interface;
+	const switch_codec_implementation_t *imp;
+	switch_bool_t found = SWITCH_FALSE;
+
+	if (!(codec_interface = switch_loadable_module_get_codec_interface(iananame, NULL))) {
+		return SWITCH_FALSE;
+	}
+
+	for (imp = codec_interface->implementations; imp; imp = imp->next) {
+		if (imp->number_of_channels == channels) {
+			found = SWITCH_TRUE;
+			break;
+		}
+	}
+
+	UNPROTECT_INTERFACE(codec_interface);
+
+	return found;
+}
+
 static int get_channels(const char *name, int dft)
 {
 
@@ -5760,7 +5782,7 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 						}
 						if (!zstr((char *) mmap->rm_fmtp) && switch_stristr("stereo=1", (char *) mmap->rm_fmtp)) {
 							uint32_t allow_channels = switch_core_max_audio_channels(0);
-							if (!allow_channels || allow_channels >= 2) { /*default*/
+							if ((!allow_channels || allow_channels >= 2) && codec_has_channels(mimp->iananame, 2)) { /*default*/
 								pmap->channels = 2;
 							} else { /* allow_channels == 1 */
 								switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus: setting 1 audio channel via config.\n");
