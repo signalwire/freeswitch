@@ -164,6 +164,7 @@ struct switch_rtp_engine_s {
 
 	dtls_fingerprint_t local_dtls_fingerprint;
 	dtls_fingerprint_t remote_dtls_fingerprint;
+	char *remote_dtls_fp_set;
 
 	char *remote_rtp_ice_addr;
 	switch_port_t remote_rtp_ice_port;
@@ -3967,6 +3968,25 @@ static int dtls_ok(switch_core_session_t *session)
 	return switch_channel_test_flag(session->channel, CF_DTLS_OK);
 }
 
+static int sdp_has_dtls_fingerprint(sdp_session_t *sdp, sdp_media_t *m)
+{
+	sdp_attribute_t *attr;
+
+	for (attr = m->m_attributes; attr; attr = attr->a_next) {
+		if (!zstr(attr->a_name) && !strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
+			return 1;
+		}
+	}
+
+	for (attr = sdp->sdp_attributes; attr; attr = attr->a_next) {
+		if (!zstr(attr->a_name) && !strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 #ifdef _MSC_VER
 /* remove this if the break is removed from the following for loop which causes unreachable code loop */
 /* for (i = 0; i < engine->cand_acl_count; i++) { */
@@ -4064,6 +4084,145 @@ static switch_bool_t ip_possible(switch_media_handle_t *smh, const char *ip)
 	return r;
 }
 
+#define MAX_REMOTE_DTLS_FPS 16
+
+static int dtls_fp_hash_rank(const char *type)
+{
+	static const char *pref[] = { "sha-256", "sha-384", "sha-512", "sha-224", "sha-1", "md5", NULL };
+	int i;
+
+	if (!strcasecmp(type, "sha1")) {
+		type = "sha-1";
+	}
+
+	for (i = 0; pref[i]; i++) {
+		if (!strcasecmp(type, pref[i])) {
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+static int collect_dtls_fps(switch_core_session_t *session, sdp_attribute_t *attrs, char **types, char **values, int max)
+{
+	sdp_attribute_t *attr;
+	int n = 0;
+
+	for (attr = attrs; attr && n < max; attr = attr->a_next) {
+		char *type, *p;
+
+		if (zstr(attr->a_name) || strcasecmp(attr->a_name, "fingerprint") || zstr(attr->a_value)) {
+			continue;
+		}
+
+		type = switch_core_session_strdup(session, attr->a_value);
+
+		if (!(p = strchr(type, ' '))) {
+			continue;
+		}
+
+		*p++ = '\0';
+
+		while (*p == ' ') {
+			p++;
+		}
+
+		if (zstr(p) || strlen(p) >= MAX_FPSTRLEN) {
+			continue;
+		}
+
+		types[n] = type;
+		values[n] = p;
+		n++;
+	}
+
+	return n;
+}
+
+static void check_dtls_fingerprints(switch_media_handle_t *smh, switch_media_type_t type, sdp_session_t *sdp, sdp_media_t *m)
+{
+	switch_rtp_engine_t *engine = &smh->engines[type];
+	switch_core_session_t *session = smh->session;
+	char *types[MAX_REMOTE_DTLS_FPS] = { 0 };
+	char *values[MAX_REMOTE_DTLS_FPS] = { 0 };
+	dtls_fingerprint_t *last = NULL;
+	char *set = NULL;
+	int n = 0, i, best = -1, best_rank = -1;
+
+	if (!switch_rtp_has_dtls() || !dtls_ok(session)) {
+		return;
+	}
+
+	if (!m) {
+		if (collect_dtls_fps(session, sdp->sdp_attributes, types, values, MAX_REMOTE_DTLS_FPS)) {
+			switch_channel_set_flag(session->channel, CF_DTLS);
+		}
+		return;
+	}
+
+	if (!(n = collect_dtls_fps(session, m->m_attributes, types, values, MAX_REMOTE_DTLS_FPS))) {
+		n = collect_dtls_fps(session, sdp->sdp_attributes, types, values, MAX_REMOTE_DTLS_FPS);
+	}
+
+	if (!n) {
+		return;
+	}
+
+	for (i = 0; i < n; i++) {
+		int rank = dtls_fp_hash_rank(types[i]);
+
+		if (rank >= 0 && (best < 0 || rank < best_rank)) {
+			best = i;
+			best_rank = rank;
+		}
+	}
+
+	if (best < 0) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "No supported DTLS fingerprint hash function offered (first: %s)\n", types[0]);
+		best = 0;
+	}
+
+	for (i = 0; i < n; i++) {
+		if (strcasecmp(types[i], types[best])) {
+			continue;
+		}
+
+		set = set ? switch_core_session_sprintf(session, "%s|%s", set, values[i]) : switch_core_session_sprintf(session, "%s %s", types[best], values[i]);
+	}
+
+	if (switch_channel_test_flag(session->channel, CF_REINVITE) && !switch_channel_test_flag(session->channel, CF_RECOVERING) &&
+		engine->remote_dtls_fp_set && !strcasecmp(engine->remote_dtls_fp_set, set)) {
+		engine->new_dtls = 0;
+	} else {
+		engine->remote_dtls_fp_set = set;
+		engine->remote_dtls_fingerprint.type = types[best];
+		switch_set_string(engine->remote_dtls_fingerprint.str, values[best]);
+		engine->remote_dtls_fingerprint.next = NULL;
+		last = &engine->remote_dtls_fingerprint;
+
+		for (i = 0; i < n; i++) {
+			dtls_fingerprint_t *fp;
+
+			if (i == best || strcasecmp(types[i], types[best])) {
+				continue;
+			}
+
+			fp = switch_core_session_alloc(session, sizeof(*fp));
+			fp->type = types[best];
+			switch_set_string(fp->str, values[i]);
+			last->next = fp;
+			last = fp;
+		}
+
+		engine->new_dtls = 1;
+		engine->new_ice = 1;
+	}
+
+	generate_local_fingerprint(smh, type);
+	switch_channel_set_flag(session->channel, CF_DTLS);
+}
+
 //?
 static switch_status_t check_ice(switch_media_handle_t *smh, switch_media_type_t type, sdp_session_t *sdp, sdp_media_t *m)
 {
@@ -4098,6 +4257,8 @@ static switch_status_t check_ice(switch_media_handle_t *smh, switch_media_type_t
 	} else {
 		attrs[0] = sdp->sdp_attributes;
 	}
+
+	check_dtls_fingerprints(smh, type, sdp, m);
 
 	ice_resolve = switch_core_media_has_resolveice();
 
@@ -4140,35 +4301,6 @@ static switch_status_t check_ice(switch_media_handle_t *smh, switch_media_type_t
 					}
 					engine->dtls_controller = 0;
 				}
-			} else if (switch_rtp_has_dtls() && dtls_ok(smh->session) && !strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
-				char *p;
-
-				engine->remote_dtls_fingerprint.type = switch_core_session_strdup(smh->session, attr->a_value);
-
-				if ((p = strchr(engine->remote_dtls_fingerprint.type, ' '))) {
-					*p++ = '\0';
-
-					if (switch_channel_test_flag(smh->session->channel, CF_REINVITE) && !switch_channel_test_flag(smh->session->channel, CF_RECOVERING) &&
-						!zstr(engine->remote_dtls_fingerprint.str) && !strcmp(engine->remote_dtls_fingerprint.str, p)) {
-						engine->new_dtls = 0;
-					} else {
-						switch_set_string(engine->remote_dtls_fingerprint.str, p);
-						engine->new_dtls = 1;
-						engine->new_ice = 1;
-					}
-				}
-
-
-				//if (strcasecmp(engine->remote_dtls_fingerprint.type, "sha-256")) {
-				//	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(smh->session), SWITCH_LOG_WARNING, "Unsupported fingerprint type.\n");
-				//engine->local_dtls_fingerprint.type = NULL;
-				//engine->remote_dtls_fingerprint.type = NULL;
-				//}
-
-
-				generate_local_fingerprint(smh, type);
-				switch_channel_set_flag(smh->session->channel, CF_DTLS);
-
 			} else if (!engine->remote_ssrc && !strcasecmp(attr->a_name, "ssrc") && attr->a_value) {
 				engine->remote_ssrc = (uint32_t) atol(attr->a_value);
 
@@ -5393,13 +5525,8 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 			}
 
 
-			if (switch_rtp_has_dtls() && dtls_ok(session)) {
-				for (attr = m->m_attributes; attr; attr = attr->a_next) {
-
-					if (!strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
-						got_crypto = 1;
-					}
-				}
+			if (switch_rtp_has_dtls() && dtls_ok(session) && sdp_has_dtls_fingerprint(sdp, m)) {
+				got_crypto = 1;
 			}
 
 			skip_rtcp = 0;
@@ -6167,12 +6294,8 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 
 			for (map = m->m_rtpmaps; map; map = map->rm_next) {
 
-				if (switch_rtp_has_dtls() && dtls_ok(session)) {
-					for (attr = m->m_attributes; attr; attr = attr->a_next) {
-						if (!strcasecmp(attr->a_name, "fingerprint") && !zstr(attr->a_value)) {
-							got_video_crypto = 1;
-						}
-					}
+				if (switch_rtp_has_dtls() && dtls_ok(session) && sdp_has_dtls_fingerprint(sdp, m)) {
+					got_video_crypto = 1;
 				}
 
 				if (!(rm_encoding = map->rm_encoding)) {
