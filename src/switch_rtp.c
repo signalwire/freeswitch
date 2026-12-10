@@ -59,6 +59,8 @@
 #define READ_DEC(rtp_session) rtp_session->reading--; switch_mutex_unlock(rtp_session->read_mutex)
 #define WRITE_INC(rtp_session) switch_mutex_lock(rtp_session->write_mutex); rtp_session->writing++
 #define WRITE_DEC(rtp_session) rtp_session->writing--; switch_mutex_unlock(rtp_session->write_mutex)
+#define WRITE_SPI(rtp_session) ((rtp_session)->write_samples_per_interval ? (rtp_session)->write_samples_per_interval : (rtp_session)->samples_per_interval)
+#define WRITE_MPP(rtp_session) ((rtp_session)->write_ms_per_packet ? (rtp_session)->write_ms_per_packet : (rtp_session)->ms_per_packet)
 
 #define RTP_STUN_FREQ 1000000
 #define rtp_header_len 12
@@ -457,6 +459,8 @@ struct switch_rtp {
 	switch_time_t rtcp_last_sent;
 	uint32_t rsamples_per_interval;
 	uint32_t ms_per_packet;
+	uint32_t write_ms_per_packet;
+	uint32_t write_samples_per_interval;
 	uint32_t one_second;
 	uint32_t consecutive_flaws;
 	uint32_t jitter_lead;
@@ -1642,10 +1646,10 @@ static uint8_t get_next_write_ts(switch_rtp_t *rtp_session, uint32_t timestamp)
 	}
 
 	if (!changed) {
-		rtp_session->ts = rtp_session->last_write_ts + rtp_session->samples_per_interval;
+		rtp_session->ts = rtp_session->last_write_ts + WRITE_SPI(rtp_session);
 	} else {
 		/* Send marker bit if timestamp is lower/same as before (resetted/new timer) */
-		if (abs((int32_t)(rtp_session->ts - rtp_session->last_write_ts)) > rtp_session->samples_per_interval 
+		if (abs((int32_t)(rtp_session->ts - rtp_session->last_write_ts)) > WRITE_SPI(rtp_session) 
 			&& !(rtp_session->rtp_bugs & RTP_BUG_NEVER_SEND_MARKER)) {
 			m++;
 		}
@@ -2229,7 +2233,7 @@ static int check_rtcp_and_ice(switch_rtp_t *rtp_session)
 		rtp_session->flags[SWITCH_RTP_FLAG_AUTO_CNG] &&
 		rtp_session->send_msg.header.ts &&
 		rtp_session->cng_pt != INVALID_PT &&
-		(rtp_session->write_timer.samplecount - rtp_session->last_write_samplecount >= rtp_session->samples_per_interval * 60)) {
+		(rtp_session->write_timer.samplecount - rtp_session->last_write_samplecount >= WRITE_SPI(rtp_session) * 60)) {
 		uint8_t data[10] = { 0 };
 		switch_frame_flag_t frame_flags = SFF_NONE;
 		data[0] = 65;
@@ -4557,7 +4561,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG,
 							  "RE-Starting timer [%s] %d bytes per %dms\n", rtp_session->timer_name, samples_per_interval, ms_per_packet / 1000);
-			switch_core_timer_init(&rtp_session->write_timer, rtp_session->timer_name, (ms_per_packet / 1000), samples_per_interval, rtp_session->pool);
+			switch_core_timer_init(&rtp_session->write_timer, rtp_session->timer_name, WRITE_MPP(rtp_session) / 1000, WRITE_SPI(rtp_session), rtp_session->pool);
 		} else {
 
 			memset(&rtp_session->timer, 0, sizeof(rtp_session->timer));
@@ -4570,6 +4574,62 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 	}
 
 	return status;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_set_write_interval(switch_rtp_t *rtp_session, uint32_t ms_per_packet, uint32_t samples_per_interval)
+{
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
+	uint32_t old_mpp, old_spi;
+
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if ((!ms_per_packet) != (!samples_per_interval)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (ms_per_packet == rtp_session->ms_per_packet && samples_per_interval == rtp_session->samples_per_interval) {
+		ms_per_packet = samples_per_interval = 0;
+	}
+
+	old_mpp = WRITE_MPP(rtp_session);
+	old_spi = WRITE_SPI(rtp_session);
+
+	rtp_session->write_ms_per_packet = ms_per_packet;
+	rtp_session->write_samples_per_interval = samples_per_interval;
+
+	if (old_mpp == WRITE_MPP(rtp_session) && old_spi == WRITE_SPI(rtp_session)) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (rtp_session->timer_name && rtp_session->write_timer.timer_interface) {
+		WRITE_INC(rtp_session);
+		switch_core_timer_destroy(&rtp_session->write_timer);
+
+		if ((status = switch_core_timer_init(&rtp_session->write_timer, rtp_session->timer_name, WRITE_MPP(rtp_session) / 1000,
+											 WRITE_SPI(rtp_session), rtp_session->pool)) != SWITCH_STATUS_SUCCESS) {
+			memset(&rtp_session->write_timer, 0, sizeof(rtp_session->write_timer));
+		}
+
+		WRITE_DEC(rtp_session);
+	}
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG,
+					  "RTP write interval %ums / %u samples (read %ums / %u samples)\n",
+					  WRITE_MPP(rtp_session) / 1000, WRITE_SPI(rtp_session), rtp_session->ms_per_packet / 1000, rtp_session->samples_per_interval);
+
+	return status;
+}
+
+SWITCH_DECLARE(uint32_t) switch_rtp_get_write_samples_per_interval(switch_rtp_t *rtp_session)
+{
+	return rtp_session ? WRITE_SPI(rtp_session) : 0;
+}
+
+SWITCH_DECLARE(uint32_t) switch_rtp_get_write_ms_per_packet(switch_rtp_t *rtp_session)
+{
+	return rtp_session ? WRITE_MPP(rtp_session) : 0;
 }
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_set_ssrc(switch_rtp_t *rtp_session, uint32_t ssrc)
@@ -8817,8 +8877,8 @@ static int rtp_common_write(switch_rtp_t *rtp_session,
 			int delta = rtp_session->ts - rtp_session->last_write_ts;
 
 			if (!rtp_session->flags[SWITCH_RTP_FLAG_UDPTL] &&
-				((!rtp_session->flags[SWITCH_RTP_FLAG_RESET] && (abs(delta) > rtp_session->samples_per_interval * 10))
-				|| rtp_session->ts == rtp_session->samples_per_interval)) {
+				((!rtp_session->flags[SWITCH_RTP_FLAG_RESET] && (abs(delta) > WRITE_SPI(rtp_session) * 10))
+				|| rtp_session->ts == WRITE_SPI(rtp_session))) {
 				m++;
 			}
 
@@ -8827,12 +8887,12 @@ static int rtp_common_write(switch_rtp_t *rtp_session,
 			}
 
 			if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] &&
-				(rtp_session->write_timer.samplecount - rtp_session->last_write_samplecount) > rtp_session->samples_per_interval * 10) {
+				(rtp_session->write_timer.samplecount - rtp_session->last_write_samplecount) > WRITE_SPI(rtp_session) * 10) {
 				m++;
 			}
 
 			if (!rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] &&
-				((unsigned) ((switch_micro_time_now() - rtp_session->last_write_timestamp))) > (rtp_session->ms_per_packet * 10)) {
+				((unsigned) ((switch_micro_time_now() - rtp_session->last_write_timestamp))) > (WRITE_MPP(rtp_session) * 10)) {
 				m++;
 			}
 

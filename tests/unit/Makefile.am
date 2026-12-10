@@ -7,6 +7,7 @@ noinst_PROGRAMS += switch_stun
 noinst_PROGRAMS += test_tts_format
 noinst_PROGRAMS+= switch_hold switch_sip
 noinst_PROGRAMS += switch_core_media
+noinst_PROGRAMS += switch_core_media_ptime
 noinst_PROGRAMS += test_mod_verto
 noinst_PROGRAMS += test_mod_event_socket
 noinst_PROGRAMS += switch_timer

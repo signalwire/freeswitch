@@ -204,7 +204,18 @@ struct switch_rtp_engine_s {
 	void *engine_user_data;
 	int8_t engine_function_running;
 	switch_frame_buffer_t *write_fb;
+
+	switch_media_repacker_t *repacker;
+	const switch_codec_implementation_t *repack_in_imp;
+	const switch_codec_implementation_t *repack_out_imp;
+	switch_frame_t repack_frame;
+	uint8_t repack_data[SWITCH_RECOMMENDED_BUFFER_SIZE];
+	int8_t repack_mode;
+	int8_t repack_hook;
+	switch_codec_t *repack_hook_codec;
 };
+
+static void repack_reset(switch_rtp_engine_t *a_engine);
 
 #define MAX_REJ_STREAMS 10
 
@@ -1998,6 +2009,7 @@ SWITCH_DECLARE(void) switch_media_handle_destroy(switch_core_session_t *session)
 	switch_core_media_deactivate_rtp(session);
 
 	if (a_engine->write_fb) switch_frame_buffer_destroy(&a_engine->write_fb);
+	repack_reset(a_engine);
 
 	if (smh->msrp_session) switch_msrp_session_destroy(&smh->msrp_session);
 }
@@ -2232,6 +2244,171 @@ SWITCH_DECLARE(switch_core_media_params_t *) switch_core_media_get_mparams(switc
 	return smh->mparams;
 }
 
+static uint32_t get_ptime_var(switch_core_session_t *session, const char *name)
+{
+	const char *var = switch_channel_get_variable(session->channel, name);
+	int ms;
+
+	if (zstr(var) || (ms = atoi(var)) <= 0 || ms > 200) {
+		return 0;
+	}
+
+	return (uint32_t) ms;
+}
+
+static uint32_t get_forced_ptime(switch_core_session_t *session)
+{
+	const char *var = switch_channel_get_variable(session->channel, "rtp_force_audio_ptime");
+	int ms;
+
+	if (zstr(var) || (ms = atoi(var)) <= 0 || ms > 200) {
+		return 0;
+	}
+
+	return (uint32_t) ms;
+}
+
+SWITCH_DECLARE(const switch_codec_implementation_t *) switch_core_media_find_ptime_impl(const switch_codec_implementation_t *imp,
+																					   uint32_t ptime_ms, uint32_t maxptime_ms)
+{
+	const switch_codec_implementation_t *search[1] = { 0 };
+	char fmtp[SWITCH_MAX_CODECS][MAX_FMTP_LEN];
+	char tmp[80];
+	char *prefs[1];
+	int num;
+
+	if (!imp || !ptime_ms || imp->codec_type != SWITCH_CODEC_TYPE_AUDIO) {
+		return NULL;
+	}
+
+	if (imp->microseconds_per_packet == (int) ptime_ms * 1000) {
+		return imp;
+	}
+
+	if (maxptime_ms && ptime_ms > maxptime_ms) {
+		return NULL;
+	}
+
+	switch_snprintf(tmp, sizeof(tmp), "%s@%uh@%ui%dc", imp->iananame,
+					!strcasecmp(imp->iananame, "g722") ? imp->samples_per_second : (uint32_t) imp->actual_samples_per_second,
+					ptime_ms, imp->number_of_channels);
+	prefs[0] = tmp;
+	num = switch_loadable_module_get_codecs_sorted(search, fmtp, 1, prefs, 1);
+
+	if (num && search[0] &&
+		search[0]->microseconds_per_packet == (int) ptime_ms * 1000 &&
+		!strcasecmp(search[0]->iananame, imp->iananame) &&
+		search[0]->samples_per_second == imp->samples_per_second &&
+		search[0]->actual_samples_per_second == imp->actual_samples_per_second &&
+		search[0]->number_of_channels == imp->number_of_channels &&
+		search[0]->bits_per_second == imp->bits_per_second) {
+		return search[0];
+	}
+
+	return NULL;
+}
+
+static const switch_codec_implementation_t *force_ptime_imp(switch_core_session_t *session, const switch_codec_implementation_t *imp,
+															 uint32_t fptime, uint32_t maxptime)
+{
+	const switch_codec_implementation_t *found;
+
+	if (!fptime || !imp || imp->codec_type != SWITCH_CODEC_TYPE_AUDIO || imp->microseconds_per_packet == (int) fptime * 1000) {
+		return imp;
+	}
+
+	if ((found = switch_core_media_find_ptime_impl(imp, fptime, maxptime))) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "rtp_force_audio_ptime: %s@%ui -> %s@%ui\n",
+						  imp->iananame, imp->microseconds_per_packet / 1000, found->iananame, fptime);
+		return found;
+	}
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+					  "rtp_force_audio_ptime: no usable %s implementation at %ums (remote maxptime %u), keeping %ums\n",
+					  imp->iananame, fptime, maxptime, imp->microseconds_per_packet / 1000);
+	return imp;
+}
+
+static void asymmetric_ptime_imps(switch_core_session_t *session, const switch_codec_implementation_t **recvp,
+								  const switch_codec_implementation_t **sendp, const switch_codec_implementation_t *local,
+								  uint32_t remote_ptime, uint32_t maxptime)
+{
+	uint32_t recv_ms = get_ptime_var(session, "rtp_audio_recv_ptime");
+	uint32_t send_ms = get_ptime_var(session, "rtp_audio_send_ptime");
+	const switch_codec_implementation_t *base = *recvp, *recv_imp, *send_imp;
+
+	if (!recv_ms && !send_ms && !switch_channel_var_true(session->channel, "rtp_asymmetric_ptime")) {
+		return;
+	}
+
+	if (!base || base->codec_type != SWITCH_CODEC_TYPE_AUDIO) {
+		return;
+	}
+
+	if (!recv_ms) {
+		recv_ms = (local && !strcasecmp(local->iananame, base->iananame) ? local : base)->microseconds_per_packet / 1000;
+	}
+
+	if (!(recv_imp = switch_core_media_find_ptime_impl(base, recv_ms, 0))) {
+		recv_imp = base;
+	}
+
+	if (!send_ms) {
+		send_ms = remote_ptime ? remote_ptime : (uint32_t) recv_imp->microseconds_per_packet / 1000;
+	}
+
+	if (!(send_imp = switch_core_media_find_ptime_impl(base, send_ms, maxptime))) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+						  "asymmetric ptime: no usable %s implementation to send at %ums (remote maxptime %u), sending %ums\n",
+						  base->iananame, send_ms, maxptime, base->microseconds_per_packet / 1000);
+		send_imp = base;
+	}
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "asymmetric ptime %s: receive %dms, send %dms\n",
+					  base->iananame, recv_imp->microseconds_per_packet / 1000, send_imp->microseconds_per_packet / 1000);
+
+	*recvp = recv_imp;
+	*sendp = send_imp == recv_imp ? NULL : send_imp;
+}
+
+static void apply_forced_ptime(switch_core_session_t *session, switch_media_handle_t *smh)
+{
+	uint32_t fptime = get_forced_ptime(session);
+	int i, j, n = 0;
+
+	if (!fptime) {
+		fptime = get_ptime_var(session, "rtp_audio_recv_ptime");
+	}
+
+	if (!fptime) {
+		return;
+	}
+
+	for (i = 0; i < smh->mparams->num_codecs; i++) {
+		const switch_codec_implementation_t *imp = force_ptime_imp(session, smh->codecs[i], fptime, 0);
+		int dup = 0;
+
+		for (j = 0; j < n; j++) {
+			if (smh->codecs[j] == imp) {
+				dup = 1;
+				break;
+			}
+		}
+
+		if (dup) {
+			continue;
+		}
+
+		if (n != i) {
+			switch_copy_string(smh->fmtp[n], smh->fmtp[i], MAX_FMTP_LEN);
+		}
+
+		smh->codecs[n++] = imp;
+	}
+
+	smh->mparams->num_codecs = n;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_media_prepare_codecs(switch_core_session_t *session, switch_bool_t force)
 {
 	const char *abs, *codec_string = NULL;
@@ -2298,6 +2475,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_prepare_codecs(switch_core_ses
 	switch_channel_set_variable(session->channel, "rtp_use_codec_string", codec_string);
 	smh->codec_order_last = switch_separate_string(tmp_codec_string, ',', smh->codec_order, SWITCH_MAX_CODECS);
 	smh->mparams->num_codecs = switch_loadable_module_get_codecs_sorted(smh->codecs, smh->fmtp, SWITCH_MAX_CODECS, smh->codec_order, smh->codec_order_last);
+	apply_forced_ptime(session, smh);
 	return SWITCH_STATUS_SUCCESS;
 }
 
@@ -3607,12 +3785,22 @@ end:
 
 
 //?
+static uint32_t rtp_interval_samples(const switch_codec_implementation_t *imp)
+{
+	if (!strcasecmp(imp->iananame, "opus")) {
+		return (uint32_t) (imp->samples_per_second * (imp->microseconds_per_packet / 1000) / 1000);
+	}
+
+	return imp->samples_per_packet;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_t *session, int force, uint32_t codec_flags)
 {
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
 	int resetting = 0;
 	switch_media_handle_t *smh;
 	switch_rtp_engine_t *a_engine;
+	uint32_t send_ms;
 
 	switch_assert(session);
 
@@ -3630,6 +3818,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 		switch_goto_status(SWITCH_STATUS_FALSE, end);
 	}
 
+	send_ms = a_engine->cur_payload_map->send_codec_ms ? a_engine->cur_payload_map->send_codec_ms : a_engine->cur_payload_map->codec_ms;
+
 	if (switch_core_codec_ready(&a_engine->read_codec)) {
 		if (!force) {
 			switch_goto_status(SWITCH_STATUS_SUCCESS, end);
@@ -3637,6 +3827,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 
 		if (strcasecmp(a_engine->read_impl.iananame, a_engine->cur_payload_map->iananame) ||
 			(uint32_t) a_engine->read_impl.microseconds_per_packet / 1000 != a_engine->cur_payload_map->codec_ms ||
+			(uint32_t) a_engine->write_impl.microseconds_per_packet / 1000 != send_ms ||
 			a_engine->read_impl.samples_per_second != a_engine->cur_payload_map->rm_rate ) {
 
 			switch_core_session_reset(session, 0, 0);
@@ -3690,7 +3881,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 											a_engine->cur_payload_map->modname,
 											a_engine->cur_payload_map->rm_fmtp,
 											a_engine->cur_payload_map->rm_rate,
-											a_engine->cur_payload_map->codec_ms,
+											send_ms,
 											a_engine->cur_payload_map->channels,
 											a_engine->cur_payload_map->bitrate,
 											SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE | codec_flags,
@@ -3711,6 +3902,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 	switch_channel_set_variable(session->channel, "rtp_use_codec_fmtp", a_engine->cur_payload_map->rm_fmtp);
 	switch_channel_set_variable_printf(session->channel, "rtp_use_codec_rate", "%d", a_engine->cur_payload_map->rm_rate);
 	switch_channel_set_variable_printf(session->channel, "rtp_use_codec_ptime", "%d", a_engine->cur_payload_map->codec_ms);
+	switch_channel_set_variable_printf(session->channel, "rtp_use_codec_send_ptime", "%d", send_ms);
 	switch_channel_set_variable_printf(session->channel, "rtp_use_codec_channels", "%d", a_engine->cur_payload_map->channels);
 	switch_channel_set_variable_printf(session->channel, "rtp_last_audio_codec_string", "%s@%dh@%di@%dc",
 									   a_engine->cur_payload_map->iananame, a_engine->cur_payload_map->rm_rate, a_engine->cur_payload_map->codec_ms, a_engine->cur_payload_map->channels);
@@ -3733,6 +3925,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_set_codec(switch_core_session_
 			switch_channel_hangup(session->channel, SWITCH_CAUSE_DESTINATION_OUT_OF_ORDER);
 			switch_goto_status(SWITCH_STATUS_FALSE, end);
 		}
+
+		switch_rtp_set_write_interval(a_engine->rtp_session, a_engine->write_impl.microseconds_per_packet, rtp_interval_samples(&a_engine->write_impl));
 	}
 
 	a_engine->read_frame.rate = a_engine->cur_payload_map->rm_rate;
@@ -4509,6 +4703,7 @@ SWITCH_DECLARE(void) switch_core_session_set_ice(switch_core_session_t *session)
 #define MAX_MATCHES 30
 struct matches {
 	const switch_codec_implementation_t *imp;
+	const switch_codec_implementation_t *send_imp;
 	sdp_rtpmap_t *map;
 	int rate;
 	int codec_idx;
@@ -5688,6 +5883,26 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 				match = 1;
 				a_engine->codec_negotiated = 1;
 
+				{
+					uint32_t fptime = get_forced_ptime(session);
+					uint32_t mptime = maxptime > 0 ? (uint32_t) maxptime : 0;
+
+					for (j = 0; j < m_idx; j++) {
+						const switch_codec_implementation_t *local = NULL;
+
+						if (fptime) {
+							matches[j].imp = force_ptime_imp(session, matches[j].imp, fptime, mptime);
+						}
+
+						if (matches[j].codec_idx >= 0 && matches[j].codec_idx < total_codecs) {
+							local = codec_array[matches[j].codec_idx];
+						}
+
+						matches[j].send_imp = NULL;
+						asymmetric_ptime_imps(session, &matches[j].imp, &matches[j].send_imp, local, ptime > 0 ? (uint32_t) ptime : 0, mptime);
+					}
+				}
+
 				for(j = 0; j < m_idx && smh->num_negotiated_codecs < SWITCH_MAX_CODECS; j++) {
 					payload_map_t *pmap = switch_core_media_add_payload_map(session,
 																			SWITCH_MEDIA_TYPE_AUDIO,
@@ -5721,6 +5936,8 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 						pmap->rm_rate = mimp->actual_samples_per_second;
 					}
 					pmap->codec_ms = mimp->microseconds_per_packet / 1000;
+					pmap->send_codec_ms = (matches[j].send_imp && matches[j].send_imp != mimp) ?
+						(uint32_t) matches[j].send_imp->microseconds_per_packet / 1000 : 0;
 					pmap->bitrate = mimp->bits_per_second;
 					pmap->channels = mmap->rm_params ? atoi(mmap->rm_params) : 1;
 
@@ -7211,7 +7428,7 @@ static void *SWITCH_THREAD_FUNC audio_write_thread(switch_thread_t *thread, void
 	write_impl = session->write_impl;
 
 	switch_core_timer_init(&timer, "soft", write_impl.microseconds_per_packet / 1000,
-						   write_impl.samples_per_packet, switch_core_session_get_pool(session));
+						   rtp_interval_samples(&write_impl), switch_core_session_get_pool(session));
 
 	mh->up = 1;
 
@@ -7227,17 +7444,22 @@ static void *SWITCH_THREAD_FUNC audio_write_thread(switch_thread_t *thread, void
 			write_impl = session->write_impl;
 			switch_core_timer_destroy(&timer);
 			switch_core_timer_init(&timer, "soft", write_impl.microseconds_per_packet / 1000,
-								   write_impl.samples_per_packet, switch_core_session_get_pool(session));
+								   rtp_interval_samples(&write_impl), switch_core_session_get_pool(session));
 
 		}
 
 		switch_core_timer_next(&timer);
 
-		if (switch_frame_buffer_trypop(a_engine->write_fb, &pop) == SWITCH_STATUS_SUCCESS && pop) {
+		if ((switch_frame_buffer_trypop(a_engine->write_fb, &pop) == SWITCH_STATUS_SUCCESS ||
+			 switch_frame_buffer_pop_timeout(a_engine->write_fb, &pop, write_impl.microseconds_per_packet / 2) == SWITCH_STATUS_SUCCESS) && pop) {
 			switch_frame_t *frame = (switch_frame_t *)pop;
 
 			if ((switch_size_t)pop == 1) {
 				break;
+			}
+
+			if (!frame->timestamp && !(frame->flags & SFF_RAW_RTP)) {
+				frame->timestamp = timer.samplecount;
 			}
 
 			perform_write(session, frame, SWITCH_IO_FLAG_QUEUED, 0);
@@ -8786,6 +9008,7 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_activate_rtp(switch_core_sessi
 
 		if (switch_rtp_ready(a_engine->rtp_session)) {
 			switch_rtp_set_payload_map(a_engine->rtp_session, &a_engine->payload_map);
+			switch_rtp_set_write_interval(a_engine->rtp_session, a_engine->write_impl.microseconds_per_packet, rtp_interval_samples(&a_engine->write_impl));
 		}
 	}
 
@@ -14093,6 +14316,7 @@ SWITCH_DECLARE (void) switch_core_media_recover_session(switch_core_session_t *s
 		char *tmp_codec_string = switch_core_session_strdup(smh->session, tmp);
 		smh->codec_order_last = switch_separate_string(tmp_codec_string, ',', smh->codec_order, SWITCH_MAX_CODECS);
 		smh->mparams->num_codecs = switch_loadable_module_get_codecs_sorted(smh->codecs, smh->fmtp, SWITCH_MAX_CODECS, smh->codec_order, smh->codec_order_last);
+		apply_forced_ptime(session, smh);
 	}
 
 	if ((tmp = switch_channel_get_variable(session->channel, "rtp_2833_send_payload"))) {
@@ -15828,6 +16052,444 @@ SWITCH_DECLARE(switch_msrp_session_t *) switch_core_media_get_msrp_session(switc
 	return session->media_handle->msrp_session;
 }
 
+typedef struct {
+	const char *iananame;
+	uint32_t frame_ms;
+	uint8_t has_sid;
+} repack_codec_t;
+
+static const repack_codec_t repack_codecs[] = {
+	{"PCMU", 0, 0},
+	{"PCMA", 0, 0},
+	{"G722", 0, 0},
+	{"L16", 0, 0},
+	{"G726-16", 0, 0},
+	{"G726-24", 0, 0},
+	{"G726-32", 0, 0},
+	{"G726-40", 0, 0},
+	{"AAL2-G726-16", 0, 0},
+	{"AAL2-G726-24", 0, 0},
+	{"AAL2-G726-32", 0, 0},
+	{"AAL2-G726-40", 0, 0},
+	{"G729", 10, 1},
+	{"GSM", 20, 0},
+	{NULL, 0, 0}
+};
+
+struct switch_media_repacker_s {
+	const switch_codec_implementation_t *in;
+	const switch_codec_implementation_t *out;
+	const repack_codec_t *rc;
+	uint32_t unit_size;
+	switch_buffer_t *buffer;
+	uint8_t *tail;
+	uint32_t tail_len;
+};
+
+static const repack_codec_t *repack_find_codec(const char *iananame)
+{
+	int i;
+
+	for (i = 0; repack_codecs[i].iananame; i++) {
+		if (!strcasecmp(repack_codecs[i].iananame, iananame)) {
+			return &repack_codecs[i];
+		}
+	}
+
+	return NULL;
+}
+
+static switch_bool_t repack_same_codec(const switch_codec_implementation_t *in, const switch_codec_implementation_t *out)
+{
+	if (!in || !out || in == out) return SWITCH_FALSE;
+	if (in->codec_type != SWITCH_CODEC_TYPE_AUDIO || out->codec_type != SWITCH_CODEC_TYPE_AUDIO) return SWITCH_FALSE;
+	if (zstr(in->iananame) || zstr(out->iananame) || strcasecmp(in->iananame, out->iananame)) return SWITCH_FALSE;
+	if (in->samples_per_second != out->samples_per_second ||
+		in->actual_samples_per_second != out->actual_samples_per_second ||
+		in->number_of_channels != out->number_of_channels) return SWITCH_FALSE;
+	if (in->microseconds_per_packet <= 0 || out->microseconds_per_packet <= 0) return SWITCH_FALSE;
+	return SWITCH_TRUE;
+}
+
+static uint32_t repack_unit_size(const switch_codec_implementation_t *in, const switch_codec_implementation_t *out, const repack_codec_t **rcp)
+{
+	const repack_codec_t *rc;
+	uint64_t unit_us, num;
+
+	if (!repack_same_codec(in, out)) return 0;
+	if (!(rc = repack_find_codec(in->iananame))) return 0;
+	if (in->bits_per_second != out->bits_per_second) return 0;
+	if (!in->encoded_bytes_per_packet || !out->encoded_bytes_per_packet) return 0;
+	if (out->encoded_bytes_per_packet > SWITCH_RECOMMENDED_BUFFER_SIZE / 2) return 0;
+
+	if ((uint64_t) in->encoded_bytes_per_packet * (uint64_t) out->microseconds_per_packet !=
+		(uint64_t) out->encoded_bytes_per_packet * (uint64_t) in->microseconds_per_packet) return 0;
+
+	unit_us = rc->frame_ms ? (uint64_t) rc->frame_ms * 1000 : 1000;
+
+	if ((uint64_t) out->microseconds_per_packet % unit_us || (uint64_t) in->microseconds_per_packet % unit_us) return 0;
+
+	num = (uint64_t) in->encoded_bytes_per_packet * unit_us;
+
+	if (num % (uint64_t) in->microseconds_per_packet) return 0;
+
+	if (rcp) *rcp = rc;
+
+	return (uint32_t) (num / (uint64_t) in->microseconds_per_packet);
+}
+
+SWITCH_DECLARE(uint32_t) switch_core_media_repack_unit_size(const switch_codec_implementation_t *in, const switch_codec_implementation_t *out)
+{
+	return repack_unit_size(in, out, NULL);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_create(switch_media_repacker_t **repackerp,
+															 const switch_codec_implementation_t *in,
+															 const switch_codec_implementation_t *out)
+{
+	switch_media_repacker_t *repacker;
+	const repack_codec_t *rc = NULL;
+	uint32_t unit_size;
+
+	switch_assert(repackerp);
+	*repackerp = NULL;
+
+	if (!(unit_size = repack_unit_size(in, out, &rc))) {
+		return SWITCH_STATUS_NOTIMPL;
+	}
+
+	switch_zmalloc(repacker, sizeof(*repacker));
+	repacker->in = in;
+	repacker->out = out;
+	repacker->rc = rc;
+	repacker->unit_size = unit_size;
+
+	if (switch_buffer_create_dynamic(&repacker->buffer, out->encoded_bytes_per_packet * 2, out->encoded_bytes_per_packet * 4, 0) != SWITCH_STATUS_SUCCESS) {
+		free(repacker);
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	if (rc->has_sid) {
+		switch_zmalloc(repacker->tail, unit_size);
+	}
+
+	*repackerp = repacker;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(void) switch_media_repacker_destroy(switch_media_repacker_t **repackerp)
+{
+	switch_media_repacker_t *repacker;
+
+	if (!repackerp || !(repacker = *repackerp)) {
+		return;
+	}
+
+	*repackerp = NULL;
+	switch_buffer_destroy(&repacker->buffer);
+	switch_safe_free(repacker->tail);
+	free(repacker);
+}
+
+SWITCH_DECLARE(void) switch_media_repacker_reset(switch_media_repacker_t *repacker)
+{
+	if (repacker) {
+		switch_buffer_zero(repacker->buffer);
+		repacker->tail_len = 0;
+	}
+}
+
+SWITCH_DECLARE(switch_bool_t) switch_media_repacker_matches(switch_media_repacker_t *repacker,
+															const switch_codec_implementation_t *in,
+															const switch_codec_implementation_t *out)
+{
+	return (repacker && repacker->in == in && repacker->out == out) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+SWITCH_DECLARE(uint32_t) switch_media_repacker_unit_size(switch_media_repacker_t *repacker)
+{
+	return repacker ? repacker->unit_size : 0;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_feed(switch_media_repacker_t *repacker, const void *data, uint32_t datalen)
+{
+	uint32_t whole, tail;
+
+	if (!repacker || !data || !datalen) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	whole = datalen - (datalen % repacker->unit_size);
+	tail = datalen - whole;
+
+	if (tail && !repacker->rc->has_sid) {
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	if (repacker->tail_len) {
+		return SWITCH_STATUS_INUSE;
+	}
+
+	if (whole && !switch_buffer_write(repacker->buffer, data, whole)) {
+		switch_media_repacker_reset(repacker);
+		return SWITCH_STATUS_MEMERR;
+	}
+
+	if (tail) {
+		memcpy(repacker->tail, (const uint8_t *) data + whole, tail);
+		repacker->tail_len = tail;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_read(switch_media_repacker_t *repacker, void *data, uint32_t *datalen)
+{
+	uint32_t want, inuse;
+
+	if (!repacker || !data || !datalen) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	want = repacker->out->encoded_bytes_per_packet;
+	inuse = (uint32_t) switch_buffer_inuse(repacker->buffer);
+
+	if (inuse >= want) {
+		if (*datalen < want) {
+			return SWITCH_STATUS_MEMERR;
+		}
+		*datalen = (uint32_t) switch_buffer_read(repacker->buffer, data, want);
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (repacker->tail_len) {
+		if (*datalen < inuse + repacker->tail_len) {
+			switch_media_repacker_reset(repacker);
+			return SWITCH_STATUS_MEMERR;
+		}
+		if (inuse) {
+			switch_buffer_read(repacker->buffer, data, inuse);
+		}
+		memcpy((uint8_t *) data + inuse, repacker->tail, repacker->tail_len);
+		*datalen = inuse + repacker->tail_len;
+		repacker->tail_len = 0;
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	*datalen = 0;
+
+	return SWITCH_STATUS_NOTFOUND;
+}
+
+static switch_bool_t repack_hook_candidate(const switch_codec_implementation_t *in, const switch_codec_implementation_t *out)
+{
+	return (repack_same_codec(in, out) && out->codec_control) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+static void repack_reset(switch_rtp_engine_t *a_engine)
+{
+	switch_media_repacker_destroy(&a_engine->repacker);
+
+	if (a_engine->repack_hook > 0 && a_engine->repack_hook_codec && switch_core_codec_ready(a_engine->repack_hook_codec)) {
+		switch_codec_repacketize_t r = { 0 };
+
+		r.reset = 1;
+		switch_core_codec_control(a_engine->repack_hook_codec, SCC_AUDIO_REPACKETIZE, SCCT_NONE, &r, SCCT_NONE, NULL, NULL, NULL);
+	}
+
+	a_engine->repack_hook = 0;
+	a_engine->repack_hook_codec = NULL;
+	a_engine->repack_in_imp = NULL;
+	a_engine->repack_out_imp = NULL;
+}
+
+static void repack_engage(switch_core_session_t *session, switch_rtp_engine_t *a_engine,
+						  const switch_codec_implementation_t *in, const switch_codec_implementation_t *out, const char *how)
+{
+	repack_reset(a_engine);
+	a_engine->repack_in_imp = in;
+	a_engine->repack_out_imp = out;
+
+	if (session->raw_write_buffer) {
+		switch_buffer_zero(session->raw_write_buffer);
+	}
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+					  "Engaging %s repacketizer %s %dms -> %dms (no transcoding)\n",
+					  how, out->iananame, in->microseconds_per_packet / 1000, out->microseconds_per_packet / 1000);
+}
+
+static switch_status_t repack_send(switch_core_session_t *session, switch_rtp_engine_t *a_engine, switch_frame_t *src,
+								   uint32_t datalen, switch_bool_t first, switch_io_flag_t flags, int stream_id)
+{
+	const switch_codec_implementation_t *out = session->write_codec->implementation;
+	switch_frame_t *f = &a_engine->repack_frame;
+	uint32_t samples = out->samples_per_packet;
+
+	if (out->encoded_bytes_per_packet) {
+		samples = (uint32_t) (((uint64_t) datalen * out->samples_per_packet) / out->encoded_bytes_per_packet);
+	}
+
+	memset(f, 0, sizeof(*f));
+	f->codec = session->write_codec;
+	f->data = a_engine->repack_data;
+	f->buflen = sizeof(a_engine->repack_data);
+	f->datalen = datalen;
+	f->samples = samples;
+	f->rate = out->samples_per_second;
+	f->channels = out->number_of_channels;
+	f->payload = out->ianacode;
+	f->timestamp = 0;
+	f->ssrc = src->ssrc;
+	f->m = first ? src->m : SWITCH_FALSE;
+
+	return perform_write(session, f, flags, stream_id);
+}
+
+static switch_status_t repack_write_bytes(switch_core_session_t *session, switch_rtp_engine_t *a_engine, switch_frame_t *frame,
+										  switch_io_flag_t flags, int stream_id)
+{
+	const switch_codec_implementation_t *in = frame->codec->implementation, *out = session->write_codec->implementation;
+	switch_status_t status;
+	switch_bool_t first = SWITCH_TRUE;
+	uint32_t len;
+
+	if (!switch_media_repacker_matches(a_engine->repacker, in, out)) {
+		repack_engage(session, a_engine, in, out, "byte");
+		if (switch_media_repacker_create(&a_engine->repacker, in, out) != SWITCH_STATUS_SUCCESS) {
+			repack_reset(a_engine);
+			return SWITCH_STATUS_IGNORE;
+		}
+	}
+
+	if ((status = switch_media_repacker_feed(a_engine->repacker, frame->data, frame->datalen)) != SWITCH_STATUS_SUCCESS) {
+		switch_media_repacker_reset(a_engine->repacker);
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	for (;;) {
+		len = sizeof(a_engine->repack_data);
+
+		if (switch_media_repacker_read(a_engine->repacker, a_engine->repack_data, &len) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
+
+		if ((status = repack_send(session, a_engine, frame, len, first, flags, stream_id)) != SWITCH_STATUS_SUCCESS) {
+			return status;
+		}
+
+		first = SWITCH_FALSE;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static switch_status_t repack_write_codec(switch_core_session_t *session, switch_rtp_engine_t *a_engine, switch_frame_t *frame,
+										  switch_io_flag_t flags, int stream_id)
+{
+	const switch_codec_implementation_t *in = frame->codec->implementation, *out = session->write_codec->implementation;
+	switch_codec_repacketize_t r = { 0 };
+	switch_bool_t first = SWITCH_TRUE;
+	switch_status_t status;
+	int loops = 0;
+
+	if (a_engine->repack_in_imp == in && a_engine->repack_out_imp == out && a_engine->repack_hook_codec == session->write_codec) {
+		if (a_engine->repack_hook < 0) {
+			return SWITCH_STATUS_IGNORE;
+		}
+	} else {
+		repack_reset(a_engine);
+		a_engine->repack_in_imp = in;
+		a_engine->repack_out_imp = out;
+		a_engine->repack_hook_codec = session->write_codec;
+	}
+
+	r.in = frame->data;
+	r.in_len = frame->datalen;
+	r.out_usec = (uint32_t) out->microseconds_per_packet;
+	r.out = a_engine->repack_data;
+	r.out_buflen = sizeof(a_engine->repack_data);
+
+	status = switch_core_codec_control(session->write_codec, SCC_AUDIO_REPACKETIZE, SCCT_NONE, &r, SCCT_NONE, NULL, NULL, NULL);
+
+	if (!r.handled) {
+		a_engine->repack_hook = -1;
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	if (status != SWITCH_STATUS_SUCCESS) {
+		a_engine->repack_hook = 0;
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	if (a_engine->repack_hook == 0) {
+		repack_engage(session, a_engine, in, out, "codec");
+		a_engine->repack_hook_codec = session->write_codec;
+		a_engine->repack_hook = 1;
+	}
+
+	while (r.out_len && loops++ < 16) {
+		if ((status = repack_send(session, a_engine, frame, r.out_len, first, flags, stream_id)) != SWITCH_STATUS_SUCCESS) {
+			return status;
+		}
+
+		first = SWITCH_FALSE;
+
+		if (!r.more) {
+			break;
+		}
+
+		r.in = NULL;
+		r.in_len = 0;
+		r.out_len = 0;
+
+		if (switch_core_codec_control(session->write_codec, SCC_AUDIO_REPACKETIZE, SCCT_NONE, &r, SCCT_NONE, NULL, NULL, NULL) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static switch_status_t ptime_repacketize_write(switch_core_session_t *session, switch_frame_t *frame, switch_io_flag_t flags, int stream_id)
+{
+	switch_media_handle_t *smh = session->media_handle;
+	switch_rtp_engine_t *a_engine;
+	const switch_codec_implementation_t *in, *out;
+
+	if (!smh || !session->write_codec || !frame->codec) {
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	a_engine = &smh->engines[SWITCH_MEDIA_TYPE_AUDIO];
+
+	if (!a_engine->repack_mode) {
+		const char *var = switch_channel_get_variable(session->channel, "rtp_ptime_repacketize");
+		a_engine->repack_mode = (!zstr(var) && !switch_true(var)) ? -1 : 1;
+	}
+
+	in = frame->codec->implementation;
+	out = session->write_codec->implementation;
+
+	if (a_engine->repack_mode < 0 || session->bugs ||
+		(frame->flags & (SFF_NOT_AUDIO | SFF_PLC | SFF_RTP_HEADER)) || !frame->datalen) {
+		if (a_engine->repack_in_imp) repack_reset(a_engine);
+		return SWITCH_STATUS_IGNORE;
+	}
+
+	if (repack_unit_size(in, out, NULL)) {
+		return repack_write_bytes(session, a_engine, frame, flags, stream_id);
+	}
+
+	if (repack_hook_candidate(in, out)) {
+		return repack_write_codec(session, a_engine, frame, flags, stream_id);
+	}
+
+	if (a_engine->repack_in_imp) repack_reset(a_engine);
+
+	return SWITCH_STATUS_IGNORE;
+}
 
 SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_session_t *session, switch_frame_t *frame, switch_io_flag_t flags,
 																int stream_id)
@@ -15883,6 +16545,14 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_sess
 
 	switch_mutex_lock(session->codec_write_mutex);
 
+	if (session->write_impl.microseconds_per_packet != session->read_impl.microseconds_per_packet &&
+		session->write_impl.microseconds_per_packet && session->read_impl.microseconds_per_packet &&
+		session->media_handle && !session->media_handle->engines[SWITCH_MEDIA_TYPE_AUDIO].media_thread &&
+		session->write_codec && session->write_codec->implementation &&
+		session->write_codec->implementation->codec_type == SWITCH_CODEC_TYPE_AUDIO) {
+		switch_core_session_start_audio_write_thread(session);
+	}
+
 	if (!(frame->codec && frame->codec->implementation)) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "%s has received a bad frame with no codec!\n",
 						  switch_channel_get_name(session->channel));
@@ -15909,6 +16579,22 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_sess
 		if (session->write_impl.codec_id == frame->codec->implementation->codec_id ||
 			session->write_impl.microseconds_per_packet != frame->codec->implementation->microseconds_per_packet) {
 			ptime_mismatch = TRUE;
+
+			if (!switch_channel_test_flag(session->channel, CF_PASSTHRU_PTIME_MISMATCH) &&
+				(repack_unit_size(frame->codec->implementation, session->write_codec->implementation, NULL) ||
+				 repack_hook_candidate(frame->codec->implementation, session->write_codec->implementation))) {
+				switch_status_t rstatus;
+
+				if (session->write_impl.microseconds_per_packet < frame->codec->implementation->microseconds_per_packet ||
+					session->write_impl.microseconds_per_packet % frame->codec->implementation->microseconds_per_packet) {
+					switch_core_session_start_audio_write_thread(session);
+				}
+
+				if ((rstatus = ptime_repacketize_write(session, frame, flags, stream_id)) != SWITCH_STATUS_IGNORE) {
+					status = rstatus;
+					goto error;
+				}
+			}
 
 			if ((switch_test_flag(frame->codec, SWITCH_CODEC_FLAG_PASSTHROUGH) || switch_test_flag(session->read_codec, SWITCH_CODEC_FLAG_PASSTHROUGH)) ||
 				switch_channel_test_flag(session->channel, CF_PASSTHRU_PTIME_MISMATCH)) {
