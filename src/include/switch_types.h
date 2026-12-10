@@ -2442,8 +2442,21 @@ typedef enum {
 	SCC_AUDIO_ADJUST_BITRATE,
 	SCC_AUDIO_VAD,
 	SCC_DEBUG,
-	SCC_CODEC_SPECIFIC
+	SCC_CODEC_SPECIFIC,
+	SCC_AUDIO_REPACKETIZE
 } switch_codec_control_command_t;
+
+typedef struct switch_codec_repacketize_s {
+	const uint8_t *in;
+	uint32_t in_len;
+	uint32_t out_usec;
+	uint8_t *out;
+	uint32_t out_buflen;
+	uint32_t out_len;
+	uint8_t more;
+	uint8_t reset;
+	uint8_t handled;
+} switch_codec_repacketize_t;
 
 typedef enum {
 	SCCT_NONE = 0,
@@ -2728,6 +2741,7 @@ typedef struct payload_map_s {
 	unsigned long rm_rate;
 	unsigned long adv_rm_rate;
 	uint32_t codec_ms;
+	uint32_t send_codec_ms;
 	uint32_t bitrate;
 
 	char *rm_fmtp;
