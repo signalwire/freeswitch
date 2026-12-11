@@ -529,6 +529,39 @@ FST_TEARDOWN_END()
 	}
 	FST_TEST_END()
 
+	FST_TEST_BEGIN(test_break_wakes_read_without_timer)
+	{
+		switch_rtp_flag_t no_timer_flags[SWITCH_RTP_FLAG_INVALID] = {0};
+		switch_frame_t frame = { 0 };
+		switch_time_t started;
+		switch_time_t elapsed;
+		switch_status_t status;
+
+		switch_core_new_memory_pool(&pool);
+
+		/* Without a timer the read blocks in poll for up to 5 s, as a UDPTL session does. */
+		rtp_session = switch_rtp_new(rx_host, rx_port, tx_host, tx_port, TEST_PT, 8000, 20 * 1000, no_timer_flags, "none", &err, pool, 0, 0);
+		fst_xcheck(rtp_session != NULL, "switch_rtp_new() without timer");
+		fst_requires(rtp_session);
+		fst_requires(switch_rtp_ready(rtp_session));
+		fst_requires(!switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_USE_TIMER));
+
+		/* The wake-up is sent from the local address, which is not the remote one, so the inject DoS checks drop it. */
+		switch_rtp_break(rtp_session);
+
+		started = switch_micro_time_now();
+		status = switch_rtp_zerocopy_read_frame(rtp_session, &frame, SWITCH_IO_FLAG_NONE);
+		elapsed = switch_micro_time_now() - started;
+
+		fst_check(status == SWITCH_STATUS_SUCCESS);
+		fst_xcheck(switch_test_flag((&frame), SFF_CNG), "a pending break returns a CNG frame");
+		fst_xcheck(elapsed < 1000000, "a pending break wakes the read without waiting for the poll timeout");
+
+		switch_rtp_destroy(&rtp_session);
+		switch_core_destroy_memory_pool(&pool);
+	}
+	FST_TEST_END()
+
 	FST_TEST_BEGIN(test_client_cert_verify)
 	{
 		dtls_state_t state;
