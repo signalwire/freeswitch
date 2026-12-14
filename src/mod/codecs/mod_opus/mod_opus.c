@@ -144,7 +144,18 @@ struct opus_context {
 	enc_stats_t encoder_stats;
 	codec_control_state_t control_state;
 	switch_bool_t recreate_decoder;
+
+	OpusRepacketizer *repack_rp;
+	uint8_t *repack_store;
+	int repack_slots;
+	int repack_pos;
+	int repack_frame_samples;
+	uint32_t repack_packets;
+	uint32_t repack_fallbacks;
 };
+
+#define OPUS_REPACK_SLOTS 6
+#define OPUS_REPACK_SLOT_LEN 1500
 
 struct {
 	switch_bool_t use_vbr;
@@ -759,10 +770,122 @@ static switch_status_t switch_opus_destroy(switch_codec_t *codec)
 			opus_encoder_destroy(context->encoder_object);
 			context->encoder_object = NULL;
 		}
+		if (context->repack_rp) {
+			if (codec->session) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG,
+								  "Opus repacketizer stats: packets out[%u] fallbacks to transcoding[%u]\n",
+								  context->repack_packets, context->repack_fallbacks);
+			}
+			opus_repacketizer_destroy(context->repack_rp);
+			context->repack_rp = NULL;
+		}
 	}
 
 	codec->private_info = NULL;
 	return SWITCH_STATUS_SUCCESS;
+}
+
+static void switch_opus_repacketize_reset(struct opus_context *context)
+{
+	if (context->repack_rp) {
+		opus_repacketizer_init(context->repack_rp);
+	}
+	context->repack_slots = 0;
+	context->repack_pos = 0;
+	context->repack_frame_samples = 0;
+}
+
+static switch_status_t switch_opus_repacketize(switch_codec_t *codec, struct opus_context *context, switch_codec_repacketize_t *r)
+{
+	int nb, k, fs;
+	uint32_t out_samples;
+	opus_int32 ret;
+
+	r->out_len = 0;
+	r->more = 0;
+	r->handled = 1;
+
+	if (r->reset) {
+		switch_opus_repacketize_reset(context);
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	if (!r->out || !r->out_usec || (r->out_usec * 48) % 1000) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	out_samples = r->out_usec * 48 / 1000;
+
+	if (!context->repack_rp) {
+		if (!(context->repack_rp = opus_repacketizer_create())) {
+			return SWITCH_STATUS_MEMERR;
+		}
+		context->repack_store = switch_core_alloc(codec->memory_pool, OPUS_REPACK_SLOTS * OPUS_REPACK_SLOT_LEN);
+		switch_opus_repacketize_reset(context);
+	}
+
+	if (r->in && r->in_len) {
+		uint8_t *slot;
+
+		if (r->in_len > OPUS_REPACK_SLOT_LEN || context->repack_slots >= OPUS_REPACK_SLOTS) {
+			goto fallback;
+		}
+
+		fs = opus_packet_get_samples_per_frame(r->in, 48000);
+
+		if (fs <= 0 || out_samples % (uint32_t) fs || (context->repack_frame_samples && fs != context->repack_frame_samples)) {
+			goto fallback;
+		}
+
+		slot = context->repack_store + (context->repack_slots * OPUS_REPACK_SLOT_LEN);
+		memcpy(slot, r->in, r->in_len);
+
+		if ((ret = opus_repacketizer_cat(context->repack_rp, slot, (opus_int32) r->in_len)) != OPUS_OK) {
+			goto fallback;
+		}
+
+		context->repack_slots++;
+		context->repack_frame_samples = fs;
+	}
+
+	if (!context->repack_frame_samples) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+
+	k = (int) (out_samples / (uint32_t) context->repack_frame_samples);
+	nb = opus_repacketizer_get_nb_frames(context->repack_rp);
+
+	if (nb - context->repack_pos >= k) {
+		ret = opus_repacketizer_out_range(context->repack_rp, context->repack_pos, context->repack_pos + k, r->out, (opus_int32) r->out_buflen);
+
+		if (ret <= 0) {
+			goto fallback;
+		}
+
+		r->out_len = (uint32_t) ret;
+		context->repack_pos += k;
+		context->repack_packets++;
+
+		if (context->repack_pos == nb) {
+			opus_repacketizer_init(context->repack_rp);
+			context->repack_slots = 0;
+			context->repack_pos = 0;
+		} else if (nb - context->repack_pos >= k) {
+			r->more = 1;
+		}
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+
+ fallback:
+	if (context->repack_fallbacks++ < 10 && codec->session) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG,
+						  "Opus repacketizer: cannot repack %u byte packet into %u us (frame %d samples, held %d frames), transcoding it\n",
+						  r->in_len, r->out_usec, r->in && r->in_len ? opus_packet_get_samples_per_frame(r->in, 48000) : 0,
+						  context->repack_rp ? opus_repacketizer_get_nb_frames(context->repack_rp) - context->repack_pos : 0);
+	}
+	switch_opus_repacketize_reset(context);
+	return SWITCH_STATUS_FALSE;
 }
 
 static switch_status_t switch_opus_encode(switch_codec_t *codec,
@@ -1209,6 +1332,11 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 	struct opus_context *context = codec->private_info;
 
 	switch(cmd) {
+	case SCC_AUDIO_REPACKETIZE:
+		if (!context || !cmd_data) {
+			return SWITCH_STATUS_FALSE;
+		}
+		return switch_opus_repacketize(codec, context, (switch_codec_repacketize_t *) cmd_data);
 	case SCC_CODEC_SPECIFIC:
 		{
 			const char *command = (const char *)cmd_data;
