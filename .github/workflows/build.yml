@@ -148,6 +148,8 @@ jobs:
       ARTIFACTS_PATTERN: '.*\.(deb|dsc|changes|tar.bz2|tar.gz|tar.lzma|tar.xz)$'
       DOCKERFILE: .github/docker/${{ matrix.os }}/${{ matrix.version }}/${{ matrix.platform.name }}/public.${{ matrix.release }}.Dockerfile
       MAINTAINER: "Andrey Volk <andrey@signalwire.com>"
+      # The folder of the build. META_CONTENT of meta-freeswitch-package-trigger
+      # names it again: change them together.
       META_FILE_PATH_PREFIX: /var/www/freeswitch/public/${{ matrix.release }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}
       PLATFORM: ${{ matrix.platform.name }}
       REPO_DOMAIN: "freeswitch.signalwire.com"
@@ -161,10 +163,46 @@ jobs:
           ) ||
           (github.event_name == 'workflow_dispatch' && inputs.publish)
         }}
+      UPLOAD_WITH_R2: true
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
       REPO_USERNAME: "SWUSERNAME"
       REPO_PASSWORD: ${{ needs.issue-token.outputs.token }}
+
+  # The source archives of a release: freeswitch-<version>.tar.gz and its
+  # other forms, each with its checksum files. They go into the folder of the
+  # build as the archive source_archives, next to the archives of the
+  # packages, and freeswitch-package-trigger puts them into the folder of
+  # release files.
+  source:
+    name: "SOURCE"
+    if: ${{ needs.preconfig.outputs.release == 'release' && github.event_name != 'pull_request' }}
+    permissions:
+      id-token: write
+      contents: read
+    needs:
+      - preconfig
+    uses: signalwire/actions-template/.github/workflows/cicd-docker-build-and-distribute.yml@main
+    with:
+      REF: ${{ inputs.freeswitch_ref }}
+      ARTIFACTS_PATTERN: '.*\.(tar\.bz2|tar\.gz|tar\.xz|zip|md5|sha1|sha256)$'
+      DOCKERFILE: .github/docker/debian/trixie/amd64/source.Dockerfile
+      MAINTAINER: "Andrey Volk <andrey@signalwire.com>"
+      # The folder of the release build, the one deb-public uploads to
+      META_FILE_PATH_PREFIX: /var/www/freeswitch/public/release/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}
+      PLATFORM: amd64
+      TARGET_ARTIFACT_NAME: source_archives
+      UPLOAD_BUILD_ARTIFACTS: >-
+        ${{
+          (
+            github.event_name == 'push' &&
+            github.repository == 'signalwire/freeswitch' &&
+            contains(fromJSON('["master", "v1.10", "v1.11"]'), github.ref_name)
+          ) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish)
+        }}
+      UPLOAD_WITH_GCS: false
+      UPLOAD_WITH_R2: true
 
   revoke-token:
     name: "Revoke temporary token"
@@ -199,6 +237,35 @@ jobs:
     with:
       META_CONTENT: "gs://gcs-prod-us-central1-ci-packages-1/freeswitch/public/{release,unstable}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}"
       META_REPO: signalwire/bamboo_gha_trigger
+      META_REPO_BRANCH: trigger/freeswitch/${{ github.ref_name }}
+    secrets:
+      GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
+
+  # Announces the build to signalwire/freeswitch-package-trigger, which publishes it.
+  # META_CONTENT names the folders the deb job uploaded the archives to.
+  meta-freeswitch-package-trigger:
+    name: "Publish build data to meta-repo (freeswitch-package-trigger)"
+    # "source" does not run for an unstable build, and a job that needs a
+    # skipped job is skipped with it unless its own condition decides.
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.deb-public.result == 'success' &&
+        contains(fromJSON('["success", "skipped"]'), needs.source.result) &&
+        github.event_name == 'push' &&
+        github.repository == 'signalwire/freeswitch' &&
+        contains(fromJSON('["master", "v1.10", "v1.11"]'), github.ref_name)
+      }}
+    needs:
+      - deb-public
+      - source
+    permissions:
+      id-token: write
+      contents: read
+    uses: signalwire/actions-template/.github/workflows/meta-repo-content.yml@main
+    with:
+      META_CONTENT: "s3://apt-builds/freeswitch/public/{release,unstable}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}"
+      META_REPO: signalwire/freeswitch-package-trigger
       META_REPO_BRANCH: trigger/freeswitch/${{ github.ref_name }}
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
