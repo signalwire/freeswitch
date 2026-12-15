@@ -149,12 +149,18 @@ static int freeswitch_kill_background(void)
 		}
 #else
 		/* for unix, send the signal to kill. */
-		kill(pid, SIGTERM);
+		if (kill(pid, SIGTERM) != 0) {
+			fprintf(stderr, "Cannot kill %d: %d - %s\n", (int) pid, errno, strerror(errno));
+			fclose(f);
+			return 255;
+		}
 #endif
 	}
 
 	/* be nice and close the file handle to the pid file */
-	fclose(f);
+	if (fclose(f) != 0) {
+		fprintf(stderr, "Cannot close pid file %s: %s\n", path, strerror(errno));
+	}
 
 	return 0;
 }
@@ -243,7 +249,11 @@ static int check_fd(int fd, int ms)
 
 		if ((pfds[0].revents & POLLIN)) {
 			if (read(fd, &r, sizeof(r)) > -1) {
-				(void)write(fd, &r, sizeof(r));
+				if (write(fd, &r, sizeof(r)) < 0) {
+					fprintf(stderr, "Error acknowledging background process: %d - %s\n", errno, strerror(errno));
+				}
+			} else {
+				fprintf(stderr, "Error reading from background process: %d - %s\n", errno, strerror(errno));
 			}
 		}
 	}
@@ -263,7 +273,7 @@ static void daemonize(int *fds)
 			break;
 		case -1:
 			fprintf(stderr, "Error Backgrounding (fork)! %d - %s\n", errno, strerror(errno));
-			exit(EXIT_SUCCESS);
+			exit(EXIT_FAILURE);
 			break;
 		default:	/* parent process */
 			exit(EXIT_SUCCESS);
@@ -271,7 +281,7 @@ static void daemonize(int *fds)
 
 		if (setsid() < 0) {
 			fprintf(stderr, "Error Backgrounding (setsid)! %d - %s\n", errno, strerror(errno));
-			exit(EXIT_SUCCESS);
+			exit(EXIT_FAILURE);
 		}
 	}
 
@@ -285,7 +295,7 @@ static void daemonize(int *fds)
 		break;
 	case -1:
 		fprintf(stderr, "Error Backgrounding (fork2)! %d - %s\n", errno, strerror(errno));
-		exit(EXIT_SUCCESS);
+		exit(EXIT_FAILURE);
 		break;
 	default:	/* parent process */
 		fprintf(stderr, "%d Backgrounding.\n", (int) pid);
@@ -318,7 +328,9 @@ static void daemonize(int *fds)
 
 			if (system_ready < 0) {
 				printf("FreeSWITCH[%d] Error starting system! pid:%d\n", (int)getpid(), (int) pid);
-				kill(pid, 9);
+				if (kill(pid, 9) != 0) {
+					fprintf(stderr, "Cannot kill background process %d: %d - %s\n", (int) pid, errno, strerror(errno));
+				}
 				exit(EXIT_FAILURE);
 			}
 
@@ -329,27 +341,40 @@ static void daemonize(int *fds)
 	}
 
 	if (fds) {
-		setsid();
+		if (setsid() < 0) {
+			fprintf(stderr, "Error Backgrounding (setsid)! %d - %s\n", errno, strerror(errno));
+			exit(EXIT_FAILURE);
+		}
 	}
 	/* redirect std* to null */
 	fd = open("/dev/null", O_RDONLY);
 	switch_assert( fd >= 0 );
 	if (fd != 0) {
-		dup2(fd, 0);
+		if (dup2(fd, 0) < 0) {
+			fprintf(stderr, "Error redirecting stdin: %d - %s\n", errno, strerror(errno));
+			exit(EXIT_FAILURE);
+		}
 		close(fd);
 	}
 
 	fd = open("/dev/null", O_WRONLY);
 	switch_assert( fd >= 0 );
 	if (fd != 1) {
-		dup2(fd, 1);
+		if (dup2(fd, 1) < 0) {
+			fprintf(stderr, "Error redirecting stdout: %d - %s\n", errno, strerror(errno));
+			exit(EXIT_FAILURE);
+		}
 		close(fd);
 	}
 
 	fd = open("/dev/null", O_WRONLY);
 	switch_assert( fd >= 0 );
 	if (fd != 2) {
-		dup2(fd, 2);
+		if (dup2(fd, 2) < 0) {
+			/* stderr is not redirected yet, so it can still report this */
+			fprintf(stderr, "Error redirecting stderr: %d - %s\n", errno, strerror(errno));
+			exit(EXIT_FAILURE);
+		}
 		close(fd);
 	}
 	return;
@@ -368,7 +393,12 @@ static void reincarnate_protect(char **argv) {
 	sa.sa_handler = reincarnate_handle_sigterm;
 	sa_dfl.sa_handler = SIG_DFL;
  refork:
-	if ((i=fork())) { /* parent */
+	if ((i=fork()) == -1) {
+		char buf[256];
+		fprintf(stderr, "Reincarnate fork() failed: %d %s\n", errno,
+				switch_strerror_r(errno, buf, sizeof(buf)));
+		exit(EXIT_FAILURE);
+	} else if (i) { /* parent */
 		int s; pid_t r;
 		reincarnate_child = i;
 		sigaction(SIGILL, &sa, &sa4_prev);
@@ -694,7 +724,9 @@ int main(int argc, char *argv[])
 			memset(&rlp, 0, sizeof(rlp));
 			rlp.rlim_cur = RLIM_INFINITY;
 			rlp.rlim_max = RLIM_INFINITY;
-			setrlimit(RLIMIT_CORE, &rlp);
+			if (setrlimit(RLIMIT_CORE, &rlp) != 0) {
+				fprintf(stderr, "Cannot set core size limit: %d - %s\n", errno, strerror(errno));
+			}
 		}
 
 		else if (!strcmp(local_argv[x], "-waste")) {
@@ -1056,25 +1088,28 @@ int main(int argc, char *argv[])
 		struct rlimit rlp;
 
 		memset(&rlp, 0, sizeof(rlp));
-		getrlimit(RLIMIT_STACK, &rlp);
-
-		if (rlp.rlim_cur != SWITCH_THREAD_STACKSIZE) {
+		if (getrlimit(RLIMIT_STACK, &rlp) != 0) {
+			fprintf(stderr, "Cannot get stack size limit: %d - %s\n", errno, strerror(errno));
+		} else if (rlp.rlim_cur != SWITCH_THREAD_STACKSIZE) {
 			char buf[1024] = "";
 			int i = 0;
 
 			memset(&rlp, 0, sizeof(rlp));
 			rlp.rlim_cur = SWITCH_THREAD_STACKSIZE;
 			rlp.rlim_max = SWITCH_SYSTEM_THREAD_STACKSIZE;
-			setrlimit(RLIMIT_STACK, &rlp);
+			if (setrlimit(RLIMIT_STACK, &rlp) != 0) {
+				/* re-executing would only loop on the same limit, so carry on with the current stack size */
+				fprintf(stderr, "Cannot set stack size limit, continuing with the current one: %d - %s\n", errno, strerror(errno));
+			} else {
+				fspr_terminate();
+				if (argv) ret = (int) execv(argv[0], argv);
 
-			fspr_terminate();
-			if (argv) ret = (int) execv(argv[0], argv);
+				for (i = 0; i < argc; i++) {
+					switch_snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "%s ", argv[i]);
+				}
 
-			for (i = 0; i < argc; i++) {
-				switch_snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "%s ", argv[i]);
+				return system(buf);
 			}
-
-			return system(buf);
 		}
 	}
 #endif
@@ -1210,8 +1245,8 @@ int main(int argc, char *argv[])
 
 			if (write(fds[1], &v, sizeof(v)) < 0) {
 				fprintf(stderr, "System Error [%s]\n", strerror(errno));
-			} else {
-				(void)read(fds[1], &v, sizeof(v));
+			} else if (read(fds[1], &v, sizeof(v)) < 0) {
+				fprintf(stderr, "System Error [%s]\n", strerror(errno));
 			}
 
 			shutdown(fds[1], 2);

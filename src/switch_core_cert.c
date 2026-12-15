@@ -306,20 +306,42 @@ SWITCH_DECLARE(int) switch_core_gen_certs(const char *prefix)
 
 	if (pem) {
 		if ((fp = fopen(pem, "w"))) {
-			PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL);
-			PEM_write_X509(fp, x509);
-			fclose(fp);
+			int ok = PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL) && PEM_write_X509(fp, x509);
+
+			if (fclose(fp) != 0 || !ok) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot write %s: %s\n", pem, strerror(errno));
+				/* don't leave a truncated file behind, or it will be picked up as valid on the next start */
+				unlink(pem);
+			}
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot open %s: %s\n", pem, strerror(errno));
 		}
 
 	} else {
-		if (pvt && (fp = fopen(pvt, "w"))) {
-			PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL);
-			fclose(fp);
+		if (pvt) {
+			if ((fp = fopen(pvt, "w"))) {
+				int ok = PEM_write_PrivateKey(fp, pkey, NULL, NULL, 0, NULL, NULL);
+
+				if (fclose(fp) != 0 || !ok) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot write %s: %s\n", pvt, strerror(errno));
+					unlink(pvt);
+				}
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot open %s: %s\n", pvt, strerror(errno));
+			}
 		}
 
-		if (rsa && (fp = fopen(rsa, "w"))) {
-			PEM_write_X509(fp, x509);
-			fclose(fp);
+		if (rsa) {
+			if ((fp = fopen(rsa, "w"))) {
+				int ok = PEM_write_X509(fp, x509);
+
+				if (fclose(fp) != 0 || !ok) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot write %s: %s\n", rsa, strerror(errno));
+					unlink(rsa);
+				}
+			} else {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot open %s: %s\n", rsa, strerror(errno));
+			}
 		}
 	}
 

@@ -1262,6 +1262,13 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fp(FILE * fp)
 		return NULL;
 	}
 
+	if (ferror(fp)) {
+		/* don't parse a partially read document */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error reading XML stream\n");
+		free(s);
+		return NULL;
+	}
+
 	if (!(root = (switch_xml_root_t) switch_xml_parse_str(s, len))) {
 		free(s);
 
@@ -1271,6 +1278,30 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fp(FILE * fp)
 	root->dynamic = 1;			/* so we know to free s in switch_xml_free() */
 
 	return &root->xml;
+}
+
+/* read() until len bytes, EOF or a real error; a single read() may return less
+   than asked (signals, pipes, network filesystems). Returns bytes read or -1. */
+static switch_ssize_t xml_read_full(int fd, void *buf, size_t len)
+{
+	size_t total = 0;
+
+	while (total < len) {
+		ssize_t r = read(fd, (char *) buf + total, len - total);
+
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+
+		if (r == 0) {
+			break;
+		}
+
+		total += r;
+	}
+
+	return (switch_ssize_t) total;
 }
 
 /* A wrapper for switch_xml_parse_str() that accepts a file descriptor. First
@@ -1292,7 +1323,7 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_fd(int fd)
 
 	m = switch_must_malloc(st.st_size);
 
-	if (!(0<(l = read(fd, m, st.st_size)))
+	if (!(0<(l = xml_read_full(fd, m, st.st_size)))
 		|| !(root = (switch_xml_root_t) switch_xml_parse_str((char *) m, l))) {
 		free(m);
 
@@ -1374,35 +1405,54 @@ static FILE *preprocess_exec(const char *cwd, const char *command, FILE *write_f
 		}
 	} else {
 		switch_snprintf(buffer, sizeof(buffer), "<!-- exec can not execute [%s] -->", command);
-		fwrite( buffer, 1, strlen(buffer), write_fd);
+		if (fwrite( buffer, 1, strlen(buffer), write_fd) != strlen(buffer)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Short write!\n");
+		}
  	}
 #else
 	int fds[2], pid = 0;
 
 	if (pipe(fds)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Exec [%s]: pipe failed: %s\n", command, strerror(errno));
 		goto end;
 	} else {					/* good to go */
 		pid = switch_fork();
 
 		if (pid < 0) {			/* ok maybe not */
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Exec [%s]: fork failed: %s\n", command, strerror(errno));
 			close(fds[0]);
 			close(fds[1]);
 			goto end;
 		} else if (pid) {		/* parent */
 			char buf[1024] = "";
-			int bytes;
+			ssize_t bytes;
 			close(fds[1]);
-			while ((bytes = read(fds[0], buf, sizeof(buf))) > 0) {
-				if (fwrite(buf, 1, bytes, write_fd) <= 0) {
+			for (;;) {
+				bytes = read(fds[0], buf, sizeof(buf));
+				if (bytes < 0 && errno == EINTR) continue;
+				if (bytes < 0) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Exec [%s]: read failed: %s\n", command, strerror(errno));
+				}
+				if (bytes <= 0) break;
+				if (fwrite(buf, 1, bytes, write_fd) != (size_t) bytes) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Exec [%s]: short write!\n", command);
 					break;
 				}
 			}
 			close(fds[0]);
-			waitpid(pid, NULL, 0);
+			while (waitpid(pid, NULL, 0) < 0) {
+				if (errno != EINTR) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Exec [%s]: waitpid failed: %s\n", command, strerror(errno));
+					break;
+				}
+			}
 		} else {				/*  child */
 			switch_close_extra_files(fds, 2);
 			close(fds[0]);
-			dup2(fds[1], STDOUT_FILENO);
+			if (dup2(fds[1], STDOUT_FILENO) < 0) {
+				/* output would land on our own stdout instead of in the config */
+				_exit(1);
+			}
 			switch_system(command, SWITCH_TRUE);
 			close(fds[1]);
 			exit(0);
@@ -1677,6 +1727,13 @@ static int preprocess(const char *cwd, const char *file, FILE *write_fd, int rle
 	switch_safe_free(buf);
 	switch_safe_free(ebuf);
 
+	if (ferror(read_fd)) {
+		/* a read error mid-file would otherwise yield a silently truncated config */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error reading %s\n", file);
+		fclose(read_fd);
+		return -1;
+	}
+
 	fclose(read_fd);
 
 	return 0;
@@ -1698,7 +1755,7 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file_simple(const char *file)
 
 		m = switch_must_malloc(st.st_size);
 
-		if (!(0 < (l = read(fd, m, st.st_size)))) {
+		if (!(0 < (l = xml_read_full(fd, m, st.st_size)))) {
 			free(m);
 			close(fd);
 			goto error;
@@ -1751,17 +1808,30 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 	}
 
 	if ((write_fd = fopen(new_file_tmp, "w+")) == NULL) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot create %s: %s\n", new_file_tmp, strerror(errno));
 		goto done;
 	}
 
 	setvbuf(write_fd, (char *) NULL, _IOFBF, 65536);
 
 	if (preprocess(SWITCH_GLOBAL_dirs.conf_dir, file, write_fd, 0) > -1) {
-		fclose(write_fd);
+		int write_err = ferror(write_fd);
+
+		/* fclose flushes the 64K buffer: a failure here (e.g. disk full) means a truncated config */
+		if (fclose(write_fd) != 0 || write_err) {
+			write_fd = NULL;
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error writing %s: %s\n", new_file_tmp, strerror(errno));
+			unlink(new_file_tmp);
+			goto done;
+		}
 		write_fd = NULL;
-		unlink (new_file);
+
+		if (unlink(new_file) != 0 && errno != ENOENT) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Cannot delete %s: %s\n", new_file, strerror(errno));
+		}
 
 		if ( rename(new_file_tmp,new_file) ) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot rename %s to %s: %s\n", new_file_tmp, new_file, strerror(errno));
 			goto done;
 		}
 
@@ -1774,6 +1844,8 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 			}
 
 			close(fd);
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot open %s: %s\n", new_file, strerror(errno));
 		}
 	}
 

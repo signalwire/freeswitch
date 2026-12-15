@@ -1108,7 +1108,7 @@ static int write_buf(int fd, const char *buf)
 
 	int len = (int) strlen(buf);
 	if (fd && write(fd, buf, len) != len) {
-		close(fd);
+		/* the caller owns fd and closes it on its error path; closing here too was a double close */
 		return 0;
 	}
 
@@ -1244,7 +1244,14 @@ SWITCH_DECLARE(switch_bool_t) switch_simple_email(const char *to,
 				goto end;
 			}
 
-			while ((ilen = read(ifd, in, B64BUFFLEN))) {
+			while ((ilen = read(ifd, in, B64BUFFLEN)) != 0) {
+				if (ilen < 0) {
+					if (errno == EINTR) continue;
+					/* previously a read error spun here forever */
+					rval = SWITCH_FALSE;
+					err = "read error.";
+					goto end;
+				}
 				for (x = 0; x < ilen; x++) {
 					b = (b << 8) + in[x];
 					l += 8;
@@ -1257,8 +1264,9 @@ SWITCH_DECLARE(switch_bool_t) switch_simple_email(const char *to,
 					}
 				}
 				if (write(fd, &out, bytes) != bytes) {
-					rval = -1;
-					break;
+					rval = SWITCH_FALSE;
+					err = "write error.";
+					goto end;
 				} else {
 					bytes = 0;
 				}
@@ -1273,7 +1281,9 @@ SWITCH_DECLARE(switch_bool_t) switch_simple_email(const char *to,
 					out[bytes++] = '=', l += 2;
 				}
 			if (write(fd, &out, bytes) != bytes) {
-				rval = -1;
+				rval = SWITCH_FALSE;
+				err = "write error.";
+				goto end;
 			}
 
 		}
@@ -1287,11 +1297,25 @@ SWITCH_DECLARE(switch_bool_t) switch_simple_email(const char *to,
 				goto end;
 			}
 		}
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot create %s: %s\n", filename, strerror(errno));
+		/* nothing to unlink at end */
+		filename[0] = '\0';
+		rval = SWITCH_FALSE;
+		err = "Cannot create tmp file";
+		goto end;
 	}
 
 	if (fd > -1) {
-		close(fd);
+		int r = close(fd);
+
 		fd = -1;
+		if (r != 0) {
+			/* close() is where delayed write errors (e.g. ENOSPC on NFS) surface */
+			rval = SWITCH_FALSE;
+			err = "write error.";
+			goto end;
+		}
 	}
 
 	if (zstr(from)) {
@@ -1340,7 +1364,9 @@ SWITCH_DECLARE(switch_bool_t) switch_simple_email(const char *to,
 
 
 	if (newfile) {
-		unlink(newfile);
+		if (unlink(newfile) != 0 && errno != ENOENT) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Failed to delete file [%s]: %s\n", newfile, strerror(errno));
+		}
 		free(newfile);
 	}
 
@@ -1768,12 +1794,18 @@ static int get_netmask(struct sockaddr_in *me, int *mask)
 		struct sockaddr_in *sin = NULL;
 		struct in_addr ip;
 
-		ioctl(sock, SIOCGIFADDR, &ifreqs[i]);
+		if (ioctl(sock, SIOCGIFADDR, &ifreqs[i]) < 0) {
+			/* e.g. interface without an IPv4 address: skip it */
+			continue;
+		}
 		sin = (struct sockaddr_in *) &ifreqs[i].ifr_addr;
 		ip = sin->sin_addr;
 
 		if (ip.s_addr == me->sin_addr.s_addr) {
-			ioctl(sock, SIOCGIFNETMASK, &ifreqs[i]);
+			if (ioctl(sock, SIOCGIFNETMASK, &ifreqs[i]) < 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot get netmask of %s: %s\n", ifreqs[i].ifr_name, strerror(errno));
+				break;
+			}
 			sin = (struct sockaddr_in *) &ifreqs[i].ifr_addr;
 			/* mask = sin->sin_addr; */
 			*mask = sin->sin_addr.s_addr;
@@ -1785,7 +1817,9 @@ static int get_netmask(struct sockaddr_in *me, int *mask)
 
   end:
 
-	close(sock);
+	if (sock > -1) {
+		close(sock);
+	}
 	return r;
 
 }
@@ -4872,7 +4906,8 @@ SWITCH_DECLARE(int) switch_rand(void)
 	}
 
 	result = read(random_fd, &random_number, sizeof(random_number));
-	if (result < 0) {
+	if (result != sizeof(random_number)) {
+		if (result >= 0) errno = EIO; /* short read: random_number is only partly random */
 		strncpy(error_msg, strerror(errno), sizeof(error_msg) - 1);
 		error_msg[sizeof(error_msg) - 1] = '\0';
 

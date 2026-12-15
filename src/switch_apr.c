@@ -328,7 +328,10 @@ SWITCH_DECLARE(switch_time_t) switch_time_now(void)
 {
 #if defined(HAVE_CLOCK_GETTIME) && defined(SWITCH_USE_CLOCK_FUNCS)
 	struct timespec ts;
-	clock_gettime(CLOCK_REALTIME, &ts);
+	if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+		/* hot path: no logging, just fall back to the portable clock */
+		return (switch_time_t) fspr_time_now();
+	}
 	return ts.tv_sec * APR_USEC_PER_SEC + (ts.tv_nsec / 1000);
 #else
 	return (switch_time_t) fspr_time_now();
