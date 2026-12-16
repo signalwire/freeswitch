@@ -39,8 +39,21 @@ typedef enum {
 	CDR_LEG_B = (1 << 1)
 } cdr_leg_t;
 
+/* How quote characters in substituted values are escaped; set per template with the "escape" attribute */
+typedef enum {
+	CDR_ESCAPE_DOUBLE,	/* double " */
+	CDR_ESCAPE_SINGLE,	/* double ' */
+	CDR_ESCAPE_LITERAL,	/* double ' and enclose the value in '' */
+	CDR_ESCAPE_NONE		/* insert the value unchanged */
+} cdr_escape_t;
+
+typedef struct {
+	const char *str;
+	cdr_escape_t escape;
+} cdr_template_t;
+
 static char default_create_sql[] =
-	"CREATE TABLE %s (\n"
+	"CREATE TABLE %q (\n"
 	"    caller_id_name VARCHAR,\n"
 	"    caller_id_number VARCHAR,\n"
 	"    destination_number VARCHAR,\n"
@@ -56,10 +69,12 @@ static char default_create_sql[] =
 	"    account_code VARCHAR\n"
 	")\n";
 
-const char *default_template =
+static const char default_template_str[] =
 	"\"${caller_id_name}\",\"${caller_id_number}\",\"${destination_number}\",\"${context}\","
 	"\"${start_stamp}\",\"${answer_stamp}\",\"${end_stamp}\",${duration},${billsec},"
 	"\"${hangup_cause}\",\"${uuid}\",\"${bleg_uuid}\",\"${accountcode}\"";
+
+static cdr_template_t default_template = { default_template_str, CDR_ESCAPE_DOUBLE };
 
 static struct {
 	switch_memory_pool_t *pool;
@@ -110,11 +125,58 @@ static switch_status_t write_cdr(char *sql)
 }
 
 
+static switch_bool_t char_needs_escape(cdr_escape_t escape, char ch)
+{
+	switch (escape) {
+	case CDR_ESCAPE_SINGLE:
+	case CDR_ESCAPE_LITERAL:
+		return ch == '\'';
+	case CDR_ESCAPE_DOUBLE:
+		return ch == '"';
+	case CDR_ESCAPE_NONE:
+	default:
+		return SWITCH_FALSE;
+	}
+}
+
+/* switch_expand_variables_cb_t: write one substituted value escaped according to the template's escape mode */
+static switch_status_t cdr_escape_value_callback(const char *name, const char *value, switch_stream_handle_t *stream, void *user_data)
+{
+	const cdr_template_t *tpl = (const cdr_template_t *) user_data;
+	switch_bool_t literal = tpl->escape == CDR_ESCAPE_LITERAL;
+	const char *p, *run = value;
+
+	if (literal && stream->raw_write_function(stream, (uint8_t *) "'", 1) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	for (p = value; *p; p++) {
+		if (char_needs_escape(tpl->escape, *p)) {
+			/* write up to and including the quote; the next run starts at it, so it is written twice */
+			if (stream->raw_write_function(stream, (uint8_t *) run, p - run + 1) != SWITCH_STATUS_SUCCESS) {
+				return SWITCH_STATUS_FALSE;
+			}
+
+			run = p;
+		}
+	}
+
+	if (stream->raw_write_function(stream, (uint8_t *) run, p - run) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (literal && stream->raw_write_function(stream, (uint8_t *) "'", 1) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 static switch_status_t my_on_reporting(switch_core_session_t *session)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	switch_status_t status = SWITCH_STATUS_SUCCESS;
-	const char *template_str = NULL;
+	cdr_template_t *tpl = NULL;
 	char *expanded_vars = NULL, *sql = NULL;
 
 	if (globals.shutdown) {
@@ -146,25 +208,33 @@ static switch_status_t my_on_reporting(switch_core_session_t *session)
 		}
 	}
 
-	template_str = (const char *) switch_core_hash_find(globals.template_hash, globals.default_template);
+	tpl = (cdr_template_t *) switch_core_hash_find(globals.template_hash, globals.default_template);
 
-	if (!template_str) {
-		template_str = default_template;
+	if (!tpl) {
+		tpl = &default_template;
 	}
 
-	expanded_vars = switch_channel_expand_variables(channel, template_str);
+	if (tpl->escape == CDR_ESCAPE_NONE) {
+		expanded_vars = switch_channel_expand_variables(channel, tpl->str);
+	} else {
+		expanded_vars = switch_channel_expand_variables_callback(channel, tpl->str, NULL, NULL, cdr_escape_value_callback, tpl);
+	}
 
 	if (!expanded_vars) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error expanding CDR variables.\n");
+
 		return SWITCH_STATUS_FALSE;
 	}
 
-	sql = switch_mprintf("INSERT INTO %q VALUES (%s)", globals.db_table, expanded_vars);
-	assert(sql);
-	write_cdr(sql);
-	switch_safe_free(sql);
+	if ((sql = switch_mprintf("INSERT INTO %q VALUES (%s)", globals.db_table, expanded_vars))) {
+		write_cdr(sql);
+		switch_safe_free(sql);
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error building CDR SQL.\n");
+		status = SWITCH_STATUS_FALSE;
+	}
 
-	if (expanded_vars != template_str) {
+	if (expanded_vars != tpl->str) {
 		switch_safe_free(expanded_vars);
 	}
 
@@ -200,7 +270,7 @@ static switch_status_t load_config(switch_memory_pool_t *pool)
 
 	globals.pool = pool;
 
-	switch_core_hash_insert(globals.template_hash, "default", default_template);
+	switch_core_hash_insert(globals.template_hash, "default", &default_template);
 	switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Adding default template.\n");
 	globals.legs = CDR_LEG_A;
 
@@ -235,9 +305,29 @@ static switch_status_t load_config(switch_memory_pool_t *pool)
 		if ((settings = switch_xml_child(cfg, "templates"))) {
 			for (param = switch_xml_child(settings, "template"); param; param = param->next) {
 				char *var = (char *) switch_xml_attr(param, "name");
+				const char *escape = switch_xml_attr(param, "escape");
+
 				if (var) {
-					char *tpl;
-					tpl = switch_core_strdup(pool, param->txt);
+					cdr_template_t *tpl;
+					cdr_escape_t mode = CDR_ESCAPE_DOUBLE;
+
+					if (zstr(escape)) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Template %s: no escape set, using \"double\".\n", var);
+					} else if (!strcasecmp(escape, "single")) {
+						mode = CDR_ESCAPE_SINGLE;
+					} else if (!strcasecmp(escape, "double")) {
+						mode = CDR_ESCAPE_DOUBLE;
+					} else if (!strcasecmp(escape, "literal")) {
+						mode = CDR_ESCAPE_LITERAL;
+					} else if (!strcasecmp(escape, "none")) {
+						mode = CDR_ESCAPE_NONE;
+					} else {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Template %s: unknown escape \"%s\", using \"double\".\n", var, escape);
+					}
+
+					tpl = switch_core_alloc(pool, sizeof(*tpl));
+					tpl->str = switch_core_strdup(pool, param->txt);
+					tpl->escape = mode;
 
 					switch_core_hash_insert(globals.template_hash, var, tpl);
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Adding template %s.\n", var);
