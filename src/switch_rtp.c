@@ -3438,6 +3438,58 @@ static int dtls_state_handshake(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
 	return 0;
 }
 
+static void dtls_flush_output(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
+{
+	unsigned char buf[MAX_DTLS_MTU];
+	switch_size_t bytes;
+	int pending, len, ret;
+
+	while ((pending = BIO_ctrl_pending(dtls->filter_bio)) > 0) {
+		switch_assert(pending <= sizeof(buf));
+
+		len = BIO_read(dtls->write_bio, buf, pending);
+		if (len > 0) {
+			bytes = len;
+			ret = switch_socket_sendto(dtls->sock_output, dtls->remote_addr, 0, (void *)buf, &bytes);
+
+			if (ret != SWITCH_STATUS_SUCCESS) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet not written to socket: %d\n", rtp_type(rtp_session), ret);
+			} else if (bytes != len) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet write err: written %d bytes instead of %d\n", rtp_type(rtp_session), (int)bytes, len);
+			}
+		} else {
+			ret = SSL_get_error(dtls->ssl, len);
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet encode err: SSL err %d\n", rtp_type(rtp_session), ret);
+			break;
+		}
+	}
+}
+
+static void dtls_send_close_notify(switch_dtls_t *dtls)
+{
+	switch_rtp_t *rtp_session;
+
+	if (!dtls || !dtls->ssl || !(rtp_session = dtls->rtp_session)) {
+		return;
+	}
+
+	if (!SSL_is_init_finished(dtls->ssl) || (SSL_get_shutdown(dtls->ssl) & SSL_SENT_SHUTDOWN)) {
+		return;
+	}
+
+	if (!dtls->sock_output || !dtls->remote_addr) {
+		return;
+	}
+
+	if (SSL_shutdown(dtls->ssl) < 0) {
+		ERR_clear_error();
+	}
+
+	dtls_flush_output(rtp_session, dtls);
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG, "%s DTLS close_notify sent\n", rtp_type(rtp_session));
+}
+
 static void free_dtls(switch_dtls_t **dtlsp)
 {
 	switch_dtls_t *dtls;
@@ -3448,6 +3500,8 @@ static void free_dtls(switch_dtls_t **dtlsp)
 
 	dtls = *dtlsp;
 	*dtlsp = NULL;
+
+	dtls_send_close_notify(dtls);
 
 	if (dtls->ssl) {
 		SSL_free(dtls->ssl);
@@ -3460,12 +3514,9 @@ static void free_dtls(switch_dtls_t **dtlsp)
 
 static int do_dtls(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
 {
-	int r = 0, ret = 0, len;
-	switch_size_t bytes;
-	unsigned char buf[MAX_DTLS_MTU] = "";
+	int r = 0, ret = 0;
 	uint8_t is_ice = rtp_session->ice.ice_user ? 1 : 0;
 	int ready = is_ice ? (rtp_session->ice.rready && rtp_session->ice.ready) : 1;
-	int pending;
 
 	if (!dtls->bytes && !ready) {
 		return 0;
@@ -3502,24 +3553,7 @@ static int do_dtls(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
 		r = dtls_states[dtls->state](rtp_session, dtls);
 	}
 
-	while ((pending = BIO_ctrl_pending(dtls->filter_bio)) > 0) {
-		switch_assert(pending <= sizeof(buf));
-
-		len = BIO_read(dtls->write_bio, buf, pending);
-		if (len > 0) {
-			bytes = len;
-			ret = switch_socket_sendto(dtls->sock_output, dtls->remote_addr, 0, (void *)buf, &bytes);
-
-			if (ret != SWITCH_STATUS_SUCCESS) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet not written to socket: %d\n", rtp_type(rtp_session), ret);
-			} else if (bytes != len) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet write err: written %d bytes instead of %d\n", rtp_type(rtp_session), (int)bytes, len);
-			}
-		} else {
-			ret = SSL_get_error(dtls->ssl, len);
-			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "%s DTLS packet encode err: SSL err %d\n", rtp_type(rtp_session), ret);
-		}
-	}
+	dtls_flush_output(rtp_session, dtls);
 
 	return r;
 }
@@ -5375,6 +5409,13 @@ SWITCH_DECLARE(void) switch_rtp_destroy(switch_rtp_t **rtp_session)
 	if ((*rtp_session)->flags[SWITCH_RTP_FLAG_VAD]) {
 		switch_rtp_disable_vad(*rtp_session);
 	}
+
+	switch_mutex_lock((*rtp_session)->ice_mutex);
+	if ((*rtp_session)->rtcp_dtls && (*rtp_session)->rtcp_dtls != (*rtp_session)->dtls) {
+		dtls_send_close_notify((*rtp_session)->rtcp_dtls);
+	}
+	dtls_send_close_notify((*rtp_session)->dtls);
+	switch_mutex_unlock((*rtp_session)->ice_mutex);
 
 	switch_mutex_lock((*rtp_session)->flag_mutex);
 
