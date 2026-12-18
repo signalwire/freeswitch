@@ -82,38 +82,6 @@ jobs:
             echo 'release=unstable' | tee -a $GITHUB_OUTPUT
           fi
 
-  get-nonce:
-    name: "Get Nonce for token"
-    runs-on: freeswitch-repo-auth-client
-    outputs:
-      nonce: ${{ steps.get-nonce.outputs.nonce }}
-    steps:
-      - name: Get Nonce
-        id: get-nonce
-        uses: signalwire/actions-template/.github/actions/repo-auth-client@main
-        with:
-          mode: nonce
-
-  issue-token:
-    name: "Issue temporary token"
-    runs-on: ubuntu-latest
-    needs: get-nonce
-    env:
-      NONCE: ${{ needs.get-nonce.outputs.nonce }}
-    outputs:
-      token: ${{ steps.issue-token.outputs.token }}
-    steps:
-      - name: Mask Token
-        run: echo "::add-mask::$NONCE"
-
-      - name: Issue Token
-        id: issue-token
-        uses: signalwire/actions-template/.github/actions/repo-auth-client@main
-        env:
-          NONCE: ${{ needs.get-nonce.outputs.nonce }}
-        with:
-          mode: issue
-
   deb-public:
     name: "DEB-PUBLIC"
     permissions:
@@ -121,7 +89,6 @@ jobs:
       contents: read
     needs:
       - preconfig
-      - issue-token
     uses: signalwire/actions-template/.github/workflows/cicd-docker-build-and-distribute.yml@main
     strategy:
       # max-parallel: 1
@@ -163,24 +130,8 @@ jobs:
         }}
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
-      REPO_USERNAME: "SWUSERNAME"
-      REPO_PASSWORD: ${{ needs.issue-token.outputs.token }}
-
-  revoke-token:
-    name: "Revoke temporary token"
-    runs-on: ubuntu-latest
-    # if: always()
-    needs:
-      - issue-token
-      - deb-public
-    steps:
-      - name: Revoke Token
-        id: revoke-token
-        uses: signalwire/actions-template/.github/actions/repo-auth-client@main
-        env:
-          TOKEN: ${{ needs.issue-token.outputs.token }}
-        with:
-          mode: revoke
+      REPO_USERNAME: "signalwire"
+      REPO_PASSWORD: ${{ secrets.REPOTOKEN }}
 
   meta:
     name: "Publish build data to meta-repo"
