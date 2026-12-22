@@ -1827,8 +1827,10 @@ int conference_member_setup_media(conference_member_t *member, conference_obj_t 
 		}
 
 
-		member->resample_out = switch_core_alloc(member->pool, member->frame_size);
-		member->resample_out_len = member->frame_size;
+		if (!member->resample_out) {
+			member->resample_out = switch_core_alloc(member->pool, member->frame_size);
+			member->resample_out_len = member->frame_size;
+		}
 
 		/* Setup an audio buffer for the resampled audio */
 		if (!member->resample_buffer && switch_buffer_create_dynamic(&member->resample_buffer, CONF_DBLOCK_SIZE, CONF_DBUFFER_SIZE, CONF_DBUFFER_MAX)
