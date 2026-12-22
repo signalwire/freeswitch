@@ -154,6 +154,7 @@ typedef struct dtls_fp_s {
 	uint8_t data[MAX_FPLEN+1];
 	char *type;
 	char str[MAX_FPSTRLEN];
+	struct dtls_fp_s *next;
 } dtls_fingerprint_t;
 
 typedef enum {
