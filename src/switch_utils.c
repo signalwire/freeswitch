@@ -282,6 +282,11 @@ SWITCH_DECLARE(switch_status_t) switch_frame_buffer_trypop(switch_frame_buffer_t
 	return switch_queue_trypop(fb->queue, ptr);
 }
 
+SWITCH_DECLARE(switch_status_t) switch_frame_buffer_pop_timeout(switch_frame_buffer_t *fb, void **ptr, switch_interval_time_t timeout)
+{
+	return switch_queue_pop_timeout(fb->queue, ptr, timeout);
+}
+
 SWITCH_DECLARE(int) switch_frame_buffer_size(switch_frame_buffer_t *fb)
 {
 	return switch_queue_size(fb->queue);
