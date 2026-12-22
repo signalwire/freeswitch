@@ -403,6 +403,16 @@ static inline void drop_ts(switch_jb_t *jb, uint32_t ts)
 	switch_mutex_unlock(jb->list_mutex);
 }
 
+static inline int seq_before(uint16_t a, uint16_t b)
+{
+	return (int16_t)(uint16_t)(a - b) < 0;
+}
+
+static inline int ts_before(uint32_t a, uint32_t b)
+{
+	return (int32_t)(uint32_t)(a - b) < 0;
+}
+
 static inline switch_jb_node_t *jb_find_lowest_seq(switch_jb_t *jb, uint32_t ts)
 {
 	switch_jb_node_t *np, *lowest = NULL;
@@ -413,7 +423,7 @@ static inline switch_jb_node_t *jb_find_lowest_seq(switch_jb_t *jb, uint32_t ts)
 
 		if (ts && ts != np->packet.header.ts) continue;
 
-		if (!lowest || ntohs(lowest->packet.header.seq) > ntohs(np->packet.header.seq)) {
+		if (!lowest || seq_before(ntohs(np->packet.header.seq), ntohs(lowest->packet.header.seq))) {
 			lowest = np;
 		}
 	}
@@ -430,7 +440,7 @@ static inline switch_jb_node_t *jb_find_lowest_node(switch_jb_t *jb)
 	for (np = jb->node_list; np; np = np->next) {
 		if (!np->visible) continue;
 
-		if (!lowest || ntohl(lowest->packet.header.ts) > ntohl(np->packet.header.ts)) {
+		if (!lowest || ts_before(ntohl(np->packet.header.ts), ntohl(lowest->packet.header.ts))) {
 			lowest = np;
 		}
 	}
@@ -709,7 +719,7 @@ static inline void add_node(switch_jb_t *jb, switch_rtp_packet_t *packet, switch
 		}
 
 		if (ntohl(jb->highest_wrote_ts) > (UINT_MAX - 1000) && ntohl(node->packet.header.ts) < 1000) {
-			ts_diff = (UINT_MAX - ntohl(node->packet.header.ts)) + ntohl(node->packet.header.ts);
+			ts_diff = (UINT_MAX - ntohl(jb->highest_wrote_ts)) + ntohl(node->packet.header.ts);
 		} else {
 			ts_diff = abs((int)((int64_t)ntohl(node->packet.header.ts) - (int64_t)ntohl(jb->highest_wrote_ts)));
 		}
@@ -813,7 +823,7 @@ static inline switch_status_t jb_next_packet_by_seq(switch_jb_t *jb, switch_jb_n
 	}
 
 	if (!jb->target_seq) {
-		if ((node = switch_core_inthash_find(jb->node_hash, jb->target_seq))) {
+		if (jb->read_init && (node = switch_core_inthash_find(jb->node_hash, jb->target_seq))) {
 			jb_debug(jb, 2, "FOUND rollover seq: %u\n", ntohs(jb->target_seq));
 		} else if ((node = jb_find_lowest_seq(jb, 0))) {
 			jb_debug(jb, 2, "No target seq using seq: %u as a starting point\n", ntohs(node->packet.header.seq));
@@ -929,7 +939,7 @@ static inline int check_jb_size(switch_jb_t *jb)
 		}
 
 		seq_hs = ntohs(np->packet.header.seq);
-		if (target_seq_hs > seq_hs) {
+		if (seq_before(seq_hs, target_seq_hs)) {
 			hide_node(np, SWITCH_FALSE);
 			old++;
 			continue;
@@ -1256,7 +1266,7 @@ SWITCH_DECLARE(switch_status_t) switch_jb_peek_frame(switch_jb_t *jb, uint32_t t
 		frame->m = node->packet.header.m;
 		frame->datalen = node->len - SWITCH_RTP_HEADER_LEN;
 
-		if (frame->data && frame->buflen > node->len - SWITCH_RTP_HEADER_LEN) {
+		if (frame->data && frame->buflen >= node->len - SWITCH_RTP_HEADER_LEN) {
 			memcpy(frame->data, node->packet.body, node->len - SWITCH_RTP_HEADER_LEN);
 		}
 		return SWITCH_STATUS_SUCCESS;
@@ -1280,6 +1290,10 @@ SWITCH_DECLARE(switch_status_t) switch_jb_get_frames(switch_jb_t *jb, uint32_t *
 
 	if (cur_frame_len) {
 		*cur_frame_len = jb->frame_len;
+	}
+
+	if (highest_frame_len) {
+		*highest_frame_len = jb->highest_frame_len;
 	}
 
 	switch_mutex_unlock(jb->mutex);
@@ -1388,6 +1402,7 @@ SWITCH_DECLARE(uint32_t) switch_jb_pop_nack(switch_jb_t *jb)
 	uint32_t nack = 0;
 	uint16_t blp = 0;
 	uint16_t least = 0;
+	int have_least = 0;
 	int i = 0;
 	void *val;
 	const void *var;
@@ -1426,20 +1441,21 @@ SWITCH_DECLARE(uint32_t) switch_jb_pop_nack(switch_jb_t *jb)
 		//	jb_debug(jb, 3, "NACKABLE seq %u not too soon to repeat %lu\n", seq, switch_time_now() - then);
 		//}
 
-		if (seq < ntohs(jb->target_seq) - jb->frame_len) {
+		if (jb->read_init && (int16_t)(uint16_t)(seq - ntohs(jb->target_seq)) < -(int)jb->frame_len) {
 			jb_debug(jb, 3, "NACKABLE seq %u expired\n", seq);
 			switch_core_inthash_delete(jb->missing_seq_hash, (uint32_t)htons(seq));
 			goto top;
 		}
 
-		if (!least || seq < least) {
+		if (!have_least || seq_before(seq, least)) {
 			least = seq;
+			have_least = 1;
 		}
 	}
 
 	switch_safe_free(hi);
 
-	if (least && switch_core_inthash_delete(jb->missing_seq_hash, (uint32_t)htons(least))) {
+	if (have_least && switch_core_inthash_delete(jb->missing_seq_hash, (uint32_t)htons(least))) {
 		jb_debug(jb, 3, "Found NACKABLE seq %u\n", least);
 		nack = (uint32_t) htons(least);
 		switch_core_inthash_insert(jb->missing_seq_hash, nack, (void *) (intptr_t)switch_time_now());
@@ -1492,8 +1508,11 @@ SWITCH_DECLARE(switch_status_t) switch_jb_put_packet(switch_jb_t *jb, switch_rtp
 		jb->next_seq = htons(got + 1);
 	} else {
 
+		uint16_t gap = (uint16_t)(got - want);
+		int forward = (gap && gap < 0x8000) || got > want;
+
 		if (switch_core_inthash_delete(jb->missing_seq_hash, (uint32_t)htons(got))) {
-			if (got < ntohs(jb->target_seq)) {
+			if (seq_before(got, ntohs(jb->target_seq))) {
 				jb_debug(jb, 2, "got nacked seq %u too late\n", got);
 				jb_frame_inc(jb, 1);
 				jb->nack_didnt_save_the_day++;
@@ -1503,26 +1522,28 @@ SWITCH_DECLARE(switch_status_t) switch_jb_put_packet(switch_jb_t *jb, switch_rtp
 			}
 		}
 
-		if (got > want) {
-			if (got - want > jb->max_frame_len && got - want > 17) {
-				jb_debug(jb, 2, "Missing %u frames, Resetting\n", got - want);
+		if (forward) {
+			if (gap > jb->max_frame_len && gap > 17) {
+				jb_debug(jb, 2, "Missing %u frames, Resetting\n", gap);
 				jb->jitter.stats.reset_missing_frames++;
 				switch_jb_reset(jb);
 			} else {
-				if (jb->type != SJB_VIDEO && jb->frame_len < got - want) {
+				if (jb->type != SJB_VIDEO && jb->frame_len < gap) {
 					jb_frame_inc(jb, 1);
 				}
 
-				jb_debug(jb, 2, "GOT %u WANTED %u; MARK SEQS MISSING %u - %u\n", got, want, want, got - 1);
+				jb_debug(jb, 2, "GOT %u WANTED %u; MARK SEQS MISSING %u - %u\n", got, want, want, (uint16_t)(got - 1));
 
-				for (i = want; i < got; i++) {
-					jb_debug(jb, 2, "MARK MISSING %u ts:%u\n", i, ntohl(packet->header.ts));
-					switch_core_inthash_insert(jb->missing_seq_hash, (uint32_t)htons(i), (void *)(intptr_t)1);
+				for (i = 0; i < gap; i++) {
+					uint16_t missing = (uint16_t)(want + i);
+
+					jb_debug(jb, 2, "MARK MISSING %u ts:%u\n", missing, ntohl(packet->header.ts));
+					switch_core_inthash_insert(jb->missing_seq_hash, (uint32_t)htons(missing), (void *)(intptr_t)1);
 				}
 			}
 		}
 
-		if (got >= want || (want - got) > 1000) {
+		if (forward || got == want || (uint16_t)(want - got) > 1000) {
 			jb->next_seq = htons(got + 1);
 		}
 	}
