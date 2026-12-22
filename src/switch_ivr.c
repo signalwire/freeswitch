@@ -4185,6 +4185,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_insert_file(switch_core_session_t *se
 	switch_size_t sample_count = 0;
 	uint32_t pos = 0;
 	char *ext;
+	switch_status_t status = SWITCH_STATUS_SUCCESS;
 
 	switch_uuid_get(&uuid);
 	switch_uuid_format(uuid_str, &uuid);
@@ -4315,12 +4316,19 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_insert_file(switch_core_session_t *se
 		switch_core_file_close(&new_fh);
 	}
 
-	switch_file_rename(tmp_file, file, switch_core_session_get_pool(session));
-	unlink(tmp_file);
+	if (switch_file_rename(tmp_file, file, switch_core_session_get_pool(session)) != SWITCH_STATUS_SUCCESS) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Cannot rename %s to %s\n", tmp_file, file);
+		status = SWITCH_STATUS_GENERR;
+	}
+
+	/* after a successful rename tmp_file no longer exists, so ENOENT is expected */
+	if (unlink(tmp_file) != 0 && errno != ENOENT) {
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "Cannot delete %s: %s\n", tmp_file, strerror(errno));
+	}
 
 	switch_safe_free(abuf);
 
-	return SWITCH_STATUS_SUCCESS;
+	return status;
 }
 
 

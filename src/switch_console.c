@@ -219,9 +219,15 @@ SWITCH_DECLARE(switch_status_t) switch_stream_write_file_contents(switch_stream_
 		while (switch_fp_read_dline(fd, &line_buf, &llen)) {
 			stream->write_function(stream, "%s", line_buf);
 		}
+		if (ferror(fd)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error reading %s\n", path);
+		} else {
+			status = SWITCH_STATUS_SUCCESS;
+		}
 		fclose(fd);
 		switch_safe_free(line_buf);
-		status = SWITCH_STATUS_SUCCESS;
+	} else {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "Cannot open %s: %s\n", path, strerror(errno));
 	}
 
 	switch_safe_free(dpath);
@@ -1630,8 +1636,16 @@ SWITCH_DECLARE(void) switch_console_loop(void)
 		for (x = 0; x < (sizeof(cmd) - 1); x++) {
 			int c = getchar();
 			if (c < 0) {
-				int y = read(fileno(stdin), cmd, sizeof(cmd) - 1);
-				cmd[y - 1] = '\0';
+				ssize_t y = read(fileno(stdin), cmd, sizeof(cmd) - 1);
+				if (y > 0) {
+					cmd[y - 1] = '\0';
+				} else {
+					/* EOF or error: never index before the buffer */
+					if (y < 0) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Error reading console input: %s\n", strerror(errno));
+					}
+					cmd[0] = '\0';
+				}
 				break;
 			}
 

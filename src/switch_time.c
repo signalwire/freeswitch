@@ -546,9 +546,14 @@ static switch_time_t time_now(int64_t offset)
 	if (MONO) {
 #ifndef WIN32
 		struct timespec ts;
-		clock_gettime(offset ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
+		int r = clock_gettime(offset ? CLOCK_MONOTONIC : CLOCK_REALTIME, &ts);
 		if (offset < 0) offset = 0;
-		now = ts.tv_sec * APR_USEC_PER_SEC + (ts.tv_nsec / 1000) + offset;
+		if (r != 0) {
+			/* only fails for an unsupported clock, so this fallback is taken consistently */
+			now = (switch_time_t) fspr_time_now() + offset;
+		} else {
+			now = ts.tv_sec * APR_USEC_PER_SEC + (ts.tv_nsec / 1000) + offset;
+		}
 #else
 		if (offset == 0) {
 			return switch_time_now();
@@ -1174,8 +1179,10 @@ SWITCH_MODULE_RUNTIME_FUNCTION(softtimer_runtime)
 			} else {
 				if (tfd > -1 && globals.RUNNING == 1) {
 					uint64_t exp;
-					read(tfd, &exp, sizeof(exp));
-					(void)exp;
+					if (read(tfd, &exp, sizeof(exp)) != sizeof(exp) && errno != EINTR) {
+						/* the timerfd did not block for us; sleep instead of spinning */
+						do_sleep(runtime.microseconds_per_tick);
+					}
 				} else {
 					switch_time_t timediff = runtime.reference - ts;
 
