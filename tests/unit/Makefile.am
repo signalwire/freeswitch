@@ -10,6 +10,7 @@ noinst_PROGRAMS += switch_core_media
 noinst_PROGRAMS += test_mod_verto
 noinst_PROGRAMS += test_mod_event_socket
 noinst_PROGRAMS += switch_timer
+noinst_PROGRAMS += switch_core_io
 
 if HAVE_PCAP
 noinst_PROGRAMS += switch_rtp_pcap
