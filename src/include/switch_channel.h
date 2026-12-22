@@ -653,6 +653,19 @@ SWITCH_DECLARE(void) switch_channel_event_set_extended_data(_In_ switch_channel_
 SWITCH_DECLARE(char *) switch_channel_expand_variables_check(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list, uint32_t recur);
 #define switch_channel_expand_variables(_channel, _in) switch_channel_expand_variables_check(_channel, _in, NULL, NULL, 0)
 
+/*!
+  \brief Expand variables like switch_channel_expand_variables_check, passing each substituted value through a callback
+  \param channel channel to expand the variables from
+  \param in the original string
+  \param var_list optional variable permission list
+  \param api_list optional API permission list
+  \param cb called for each top-level ${...} with its final value, not for the recursive expansions behind it
+  \param user_data pointer passed to cb
+  \return the original string if no expansion takes place, otherwise a new string that must be freed; NULL if cb failed
+*/
+SWITCH_DECLARE(char *) switch_channel_expand_variables_callback(switch_channel_t *channel, const char *in, switch_event_t *var_list, switch_event_t *api_list,
+																 switch_expand_variables_cb_t cb, void *user_data);
+
 #define switch_channel_inbound_display(_channel) ((switch_channel_direction(_channel) == SWITCH_CALL_DIRECTION_INBOUND && !switch_channel_test_flag(_channel, CF_BLEG)) || (switch_channel_direction(_channel) == SWITCH_CALL_DIRECTION_OUTBOUND && switch_channel_test_flag(_channel, CF_DIALPLAN)))
 
 #define switch_channel_outbound_display(_channel) ((switch_channel_direction(_channel) == SWITCH_CALL_DIRECTION_INBOUND && switch_channel_test_flag(_channel, CF_BLEG)) || (switch_channel_direction(_channel) == SWITCH_CALL_DIRECTION_OUTBOUND && !switch_channel_test_flag(_channel, CF_DIALPLAN)))

@@ -13,6 +13,11 @@
   </settings>
   <templates>
     <!-- Note that field order must match SQL table schema, otherwise insert will fail -->
-    <template name="example">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}",${duration},${billsec},"${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}"</template>
+    <!-- escape sets how quote characters in variable values are escaped and must match how the template quotes them:
+         "double" doubles " (values inside "..."; the default).
+         "single" doubles ' (values inside '...').
+         "literal" doubles ' and encloses each value in '...' (values not quoted in the template).
+         "none" inserts values unchanged; the template must escape them itself, e.g. '${sql_escape(...)}' (single quotes only). -->
+    <template name="example" escape="double">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}",${duration},${billsec},"${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}"</template>
   </templates>
 </configuration>
