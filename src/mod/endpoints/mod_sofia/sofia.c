@@ -9814,6 +9814,24 @@ static switch_status_t create_info_event(sip_t const *sip,
 									   sip_header_as_string(nua_handle_home(nh), (void *) sip->sip_call_info));
 	}
 
+	if (sip->sip_subject) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "SIP-Subject",
+									   sip_header_as_string(nua_handle_home(nh), (void *) sip->sip_subject));
+	}
+
+	if (sip->sip_unknown) {
+		sip_unknown_t *un;
+
+		for (un = sip->sip_unknown; un; un = un->un_next) {
+			if (!zstr(un->un_name) && un->un_value) {
+				char *header_name = switch_mprintf("variable_sip_h_%s", un->un_name);
+
+				switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, header_name, un->un_value);
+				switch_safe_free(header_name);
+			}
+		}
+	}
+
 	if (alert_info) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Alert-Info", sip_header_as_string(nua_handle_home(nh), (void *) alert_info));
 	}
