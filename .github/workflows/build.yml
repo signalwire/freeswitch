@@ -132,7 +132,6 @@ jobs:
         }}
       UPLOAD_WITH_R2: true
     secrets:
-      GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
       REPO_USERNAME: "signalwire"
       REPO_PASSWORD: ${{ secrets.REPOTOKEN }}
 
