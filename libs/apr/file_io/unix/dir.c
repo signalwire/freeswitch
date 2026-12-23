@@ -287,6 +287,11 @@ fspr_status_t fspr_dir_make_recursive(const char *path, fspr_fileperms_t perm,
             fspr_err = fspr_dir_make (path, perm, pool);
     }
 
+    /* It's OK if PATH exists. Another thread may have created it
+    * before the second fspr_dir_make, so check this last. */
+    if (fspr_err == EEXIST)
+        return APR_SUCCESS;
+
     return fspr_err;
 }
 
