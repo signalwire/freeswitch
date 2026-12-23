@@ -6649,6 +6649,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					if (stat) {
 						//++rtp_session->srtp_errs[rtp_session->srtp_idx_rtp]++;
 						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP UNPROTECT ERR\n");
+						/* drop the packet, the payload is still encrypted */
+						sbytes = 0;
 					} else {
 						//rtp_session->srtp_errs[rtp_session->srtp_idx_rtp] = 0;
 					}
@@ -7652,6 +7654,9 @@ static switch_status_t read_rtcp_packet(switch_rtp_t *rtp_session, switch_size_t
 		if (stat) {
 			//++rtp_session->srtp_errs[rtp_session->srtp_idx_rtp]++;
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR, "RTCP UNPROTECT ERR\n");
+			/* drop the packet, the payload is still encrypted */
+			sbytes = 0;
+			status = SWITCH_STATUS_FALSE;
 		} else {
 			//rtp_session->srtp_errs[rtp_session->srtp_idx_rtp] = 0;
 		}
@@ -8082,7 +8087,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			rtcp_poll_status = SWITCH_STATUS_FALSE;
 
 			if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX] && has_rtcp) {
-				if (rtp_session->rtcp_recv_msg_p->header.version == 2) { //rtcp muxed
+				if (bytes && rtp_session->rtcp_recv_msg_p->header.version == 2) { //rtcp muxed
 					rtp_session->rtcp_from_addr = rtp_session->from_addr;
 					rtcp_status = rtcp_poll_status = SWITCH_STATUS_SUCCESS;
 					rtcp_bytes = bytes;
