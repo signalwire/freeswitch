@@ -1789,11 +1789,18 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 		if (rh->fh && switch_test_flag(rh->fh, SWITCH_FILE_OPEN)) {
 			if (!bug->video_ping_frame) break;
 
-			if (bug->video_ping_frame->img && switch_core_file_write_video(rh->fh, bug->video_ping_frame) != SWITCH_STATUS_SUCCESS &&
-				rh->hangup_on_error) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error writing video to %s\n", rh->file);
-				switch_channel_hangup(channel, SWITCH_CAUSE_DESTINATION_OUT_OF_ORDER);
-				switch_core_session_reset(session, SWITCH_TRUE, SWITCH_TRUE);
+			if (bug->video_ping_frame->img && switch_core_file_write_video(rh->fh, bug->video_ping_frame) != SWITCH_STATUS_SUCCESS) {
+				if (rh->hangup_on_error) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error writing video to %s\n", rh->file);
+					switch_channel_hangup(channel, SWITCH_CAUSE_DESTINATION_OUT_OF_ORDER);
+					switch_core_session_reset(session, SWITCH_TRUE, SWITCH_TRUE);
+					return SWITCH_FALSE;
+				}
+
+				/* The video can not be written (e.g. the encoder did not open): end the recording
+				 * instead of failing on every frame until the call ends. */
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "Error writing video to %s, ending the recording\n", rh->file);
+				set_completion_cause(rh, "error-writing-video");
 				return SWITCH_FALSE;
 			}
 			rh->vwrites++;
