@@ -284,6 +284,9 @@
        Used by: sofia.conf.xml dingaling.conf.xml
   -->
   <X-PRE-PROCESS cmd="stun-set" data="external_rtp_ip=stun:stun.freeswitch.org"/>
+  <!-- For a stun server that requires authentication remove the line above and change the Z- prefix to X- here.
+       The username and password have to be XML-escaped (&amp; &lt; &gt; &quot;), also when they come from a variable. -->
+  <Z-PRE-PROCESS cmd="stun-set" data="external_rtp_ip=stun:stun.server.com:3478" username="user" password="secret"/>
 
   <!-- external_sip_ip
       Used as the public IP address for SDP.
@@ -297,6 +300,8 @@
        Used by: sofia.conf.xml dingaling.conf.xml
   -->
   <X-PRE-PROCESS cmd="stun-set" data="external_sip_ip=stun:stun.freeswitch.org"/>
+  <!-- For a stun server that requires authentication remove the line above and change the Z- prefix to X- here. -->
+  <Z-PRE-PROCESS cmd="stun-set" data="external_sip_ip=stun:stun.server.com:3478" username="user" password="secret"/>
 
   <!-- unroll-loops
        Used to turn on sip loopback unrolling.

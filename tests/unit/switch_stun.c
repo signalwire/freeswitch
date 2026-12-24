@@ -32,6 +32,271 @@
 #include <switch_stun.h>
 #include <test/switch_test.h>
 
+/* STUN server for the lookup tests. The settings are filled in by a test before stun_server_start(). */
+typedef struct {
+	/* Settings */
+	int challenge;				/* answer requests without a valid signature with 401 */
+	int stale;					/* the number of signed requests to answer with 438 */
+	int sign;					/* sign the success response */
+	int duplicate;				/* send each 401 response twice */
+	int oversized_realm;		/* send REALM with this length and without a value */
+	int empty_realm;			/* send an empty REALM in the last bytes of a 1500 byte response */
+	int truncate;				/* the number of bytes missing at the end of the success response */
+	const char *nonce;			/* sent in a 401 response, a signed request has to carry the last nonce sent */
+	const char *stale_nonce;	/* sent in a 438 response */
+
+	/* Results */
+	int requests;
+	int signed_requests;
+	int first_request_len;
+	char *ip;
+	switch_port_t port;
+	char *err;
+
+	/* The address of the server */
+	char server_ip[64];
+	switch_port_t server_port;
+
+	const char *current_nonce;
+	uint8_t key[SWITCH_MD5_DIGESTSIZE];
+	switch_socket_t *sock;
+	switch_sockaddr_t *from;
+	switch_thread_t *thread;
+	volatile int running;
+} stun_server_t;
+
+#define STUN_SERVER_REALM "example.org"
+
+static void stun_server_add_attribute(switch_stun_packet_t *packet, uint16_t type, const void *value, uint16_t len)
+{
+	uint16_t length = ntohs(packet->header.length);
+	switch_stun_packet_attribute_t *attr = (switch_stun_packet_attribute_t *)((uint8_t *)packet->first_attribute + length);
+
+	attr->type = htons(type);
+	attr->length = htons(len);
+	memcpy(attr->value, value, len);
+	packet->header.length = htons((uint16_t)(length + 4 + ((len + 3) & ~3)));
+}
+
+/* Adds an attribute header with the length and no value after it */
+static void stun_server_add_attribute_header(switch_stun_packet_t *packet, uint16_t type, uint16_t len)
+{
+	uint16_t length = ntohs(packet->header.length);
+	switch_stun_packet_attribute_t *attr = (switch_stun_packet_attribute_t *)((uint8_t *)packet->first_attribute + length);
+
+	attr->type = htons(type);
+	attr->length = htons(len);
+	packet->header.length = htons((uint16_t)(length + 4));
+}
+
+static void stun_server_add_error(stun_server_t *server, switch_stun_packet_t *packet, uint8_t number)
+{
+	static const uint8_t filler[1500] = { 0 };
+	uint8_t code[4] = { 0, 0, 4, 0 };
+
+	code[3] = number;
+	stun_server_add_attribute(packet, SWITCH_STUN_ATTR_ERROR_CODE, code, sizeof(code));
+	stun_server_add_attribute(packet, SWITCH_STUN_ATTR_NONCE, server->current_nonce, (uint16_t)strlen(server->current_nonce));
+
+	if (server->oversized_realm) {
+		stun_server_add_attribute_header(packet, SWITCH_STUN_ATTR_REALM, (uint16_t)server->oversized_realm);
+	} else if (server->empty_realm) {
+		/* What is left of 1500 bytes without the headers of the packet and of the two attributes */
+		uint16_t len = (uint16_t)(1500 - SWITCH_STUN_PACKET_MIN_LEN - ntohs(packet->header.length) - 4 - 4);
+
+		stun_server_add_attribute(packet, SWITCH_STUN_ATTR_SOFTWARE, filler, len);
+		stun_server_add_attribute_header(packet, SWITCH_STUN_ATTR_REALM, 0);
+	} else {
+		stun_server_add_attribute(packet, SWITCH_STUN_ATTR_REALM, STUN_SERVER_REALM, (uint16_t)strlen(STUN_SERVER_REALM));
+	}
+}
+
+static int stun_server_nonce_matches(stun_server_t *server, switch_stun_packet_t *packet)
+{
+	switch_stun_packet_attribute_t *attr;
+	void *end = packet->first_attribute + packet->header.length;
+
+	switch_stun_packet_first_attribute(packet, attr);
+
+	do {
+		if (attr->type == SWITCH_STUN_ATTR_NONCE) {
+			return attr->length == strlen(server->current_nonce) && !memcmp(attr->value, server->current_nonce, attr->length);
+		}
+	} while (switch_stun_packet_next_attribute(attr, end));
+
+	return 0;
+}
+
+static void *SWITCH_THREAD_FUNC stun_server_thread(switch_thread_t *thread, void *obj)
+{
+	stun_server_t *server = (stun_server_t *)obj;
+
+	while (server->running) {
+		uint8_t in[1500] = { 0 };
+		uint8_t out[1500] = { 0 };
+		char host[64] = "";
+		switch_size_t bytes = sizeof(in);
+		switch_status_t integrity;
+		switch_stun_packet_t *request;
+		switch_stun_packet_t *response;
+		int copies = 1;
+
+		if (switch_socket_recvfrom(server->from, server->sock, 0, (char *)in, &bytes) != SWITCH_STATUS_SUCCESS || !bytes) {
+			continue;
+		}
+
+		integrity = switch_stun_packet_verify_integrity_key(in, (uint32_t)bytes, server->key, sizeof(server->key));
+		request = (switch_stun_packet_t *)in;
+
+		/* switch_stun_packet_parse() takes no packets without attributes */
+		if (bytes != SWITCH_STUN_PACKET_MIN_LEN && !(request = switch_stun_packet_parse(in, (uint32_t)bytes))) {
+			continue;
+		}
+
+		if (!server->requests++) {
+			server->first_request_len = (int)bytes;
+		}
+
+		if (integrity != SWITCH_STATUS_NOTFOUND) {
+			server->signed_requests++;
+		}
+
+		if (server->challenge && integrity != SWITCH_STATUS_SUCCESS) {
+			response = switch_stun_packet_build_header(SWITCH_STUN_BINDING_ERROR_RESPONSE, request->header.id, out);
+			server->current_nonce = server->nonce;
+			stun_server_add_error(server, response, 1);
+
+			if (server->duplicate) {
+				copies = 2;
+			}
+		} else if (server->challenge && (server->stale > 0 || !stun_server_nonce_matches(server, request))) {
+			response = switch_stun_packet_build_header(SWITCH_STUN_BINDING_ERROR_RESPONSE, request->header.id, out);
+			server->stale--;
+			server->current_nonce = server->stale_nonce;
+			stun_server_add_error(server, response, 38);
+		} else {
+			response = switch_stun_packet_build_header(SWITCH_STUN_BINDING_RESPONSE, request->header.id, out);
+			switch_get_addr(host, sizeof(host), server->from);
+			switch_stun_packet_attribute_add_xor_binded_address(response, host, switch_sockaddr_get_port(server->from), AF_INET);
+
+			if (server->sign) {
+				switch_stun_packet_attribute_add_integrity_key(response, server->key, sizeof(server->key));
+			}
+
+			switch_stun_packet_attribute_add_fingerprint(response);
+		}
+
+		while (copies--) {
+			bytes = switch_stun_packet_length(response);
+
+			if (response->header.type == htons(SWITCH_STUN_BINDING_RESPONSE)) {
+				bytes -= server->truncate;
+			}
+
+			switch_socket_sendto(server->sock, server->from, 0, (char *)out, &bytes);
+		}
+	}
+
+	return NULL;
+}
+
+/* Starts a server that accepts the user "user" with the password */
+static switch_status_t stun_server_start(stun_server_t *server, const char *password, switch_memory_pool_t *pool)
+{
+	switch_sockaddr_t *addr = NULL;
+	char *credentials = switch_core_sprintf(pool, "user:%s:%s", STUN_SERVER_REALM, password);
+
+	switch_md5(server->key, credentials, strlen(credentials));
+	server->current_nonce = "";
+	server->running = 1;
+	switch_find_local_ip(server->server_ip, sizeof(server->server_ip), NULL, AF_INET);
+
+	if (switch_sockaddr_create(&server->from, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_sockaddr_info_get(&addr, server->server_ip, SWITCH_UNSPEC, 0, 0, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_create(&server->sock, AF_INET, SOCK_DGRAM, 0, pool) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (switch_socket_bind(server->sock, addr) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_addr_get(&addr, SWITCH_FALSE, server->sock) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_timeout_set(server->sock, 100000) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	server->server_port = switch_sockaddr_get_port(addr);
+
+	return switch_thread_create(&server->thread, NULL, stun_server_thread, server, pool);
+}
+
+static void stun_server_stop(stun_server_t *server)
+{
+	switch_status_t status;
+
+	server->running = 0;
+
+	if (server->thread) {
+		switch_thread_join(&status, server->thread);
+	}
+
+	if (server->sock) {
+		switch_socket_close(server->sock);
+	}
+}
+
+/* Runs switch_stun_lookup_auth() with the username and the password against a server that accepts "user" with server_password */
+static switch_status_t stun_server_lookup(stun_server_t *server, const char *server_password, const char *username, const char *password, switch_memory_pool_t *pool)
+{
+	switch_status_t status = stun_server_start(server, server_password, pool);
+
+	if (status == SWITCH_STATUS_SUCCESS) {
+		server->ip = server->server_ip;
+		status = switch_stun_lookup_auth(&server->ip, &server->port, server->server_ip, server->server_port, username, password, &server->err, pool);
+	}
+
+	stun_server_stop(server);
+
+	return status;
+}
+
+/* Parses a configuration file with the given lines, where $${stun_test_server} is "stun:ip:port" of the server.
+   Returns the text left of the file after the preprocessing, or NULL. */
+static char *stun_server_preprocess(stun_server_t *server, const char *lines, switch_memory_pool_t *pool)
+{
+	char *path = switch_core_sprintf(pool, "%s%sstun_set_test.xml", SWITCH_GLOBAL_dirs.temp_dir, SWITCH_PATH_SEPARATOR);
+	char *text = NULL;
+	FILE *file = fopen(path, "w");
+	switch_xml_t xml;
+
+	if (!file) {
+		return NULL;
+	}
+
+	fputs("<document>\n", file);
+	fputs(lines, file);
+	fputs("</document>\n", file);
+	fclose(file);
+
+	switch_core_set_variable("stun_test_server", switch_core_sprintf(pool, "stun:%s:%d", server->server_ip, server->server_port));
+
+	if ((xml = switch_xml_parse_file(path))) {
+		char buf[1024] = "";
+
+		if ((file = fopen(xml->free_path, "r"))) {
+			size_t len = fread(buf, 1, sizeof(buf) - 1, file);
+
+			buf[len] = '\0';
+			text = switch_core_strdup(pool, buf);
+			fclose(file);
+		}
+
+		switch_xml_free(xml);
+	}
+
+	remove(path);
+
+	return text;
+}
+
 FST_CORE_BEGIN("./conf_stun")
 {
 FST_SUITE_BEGIN(switch_stun)
@@ -520,6 +785,415 @@ FST_TEARDOWN_END()
 			count++;
 		}
 		fst_xcheck(count == 2, "iterator reaches the trailing attribute in the last bytes of the message");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_integrity_key_rfc5769)
+	{
+		/* RFC 5769, section 2.4: a request with long-term credentials, the realm "example.org" and the password "TheMatrIX" */
+		static const uint8_t request[] = {
+			0x00, 0x01, 0x00, 0x60, 0x21, 0x12, 0xa4, 0x42, 0x78, 0xad, 0x34, 0x33, 0xc6, 0xad, 0x72, 0xc0,
+			0x29, 0xda, 0x41, 0x2e, 0x00, 0x06, 0x00, 0x12, 0xe3, 0x83, 0x9e, 0xe3, 0x83, 0x88, 0xe3, 0x83,
+			0xaa, 0xe3, 0x83, 0x83, 0xe3, 0x82, 0xaf, 0xe3, 0x82, 0xb9, 0x00, 0x00, 0x00, 0x15, 0x00, 0x1c,
+			0x66, 0x2f, 0x2f, 0x34, 0x39, 0x39, 0x6b, 0x39, 0x35, 0x34, 0x64, 0x36, 0x4f, 0x4c, 0x33, 0x34,
+			0x6f, 0x4c, 0x39, 0x46, 0x53, 0x54, 0x76, 0x79, 0x36, 0x34, 0x73, 0x41, 0x00, 0x14, 0x00, 0x0b,
+			0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x6f, 0x72, 0x67, 0x00, 0x00, 0x08, 0x00, 0x14,
+			0xf6, 0x70, 0x24, 0x65, 0x6d, 0xd6, 0x4a, 0x3e, 0x02, 0xb8, 0xe0, 0x71, 0x2e, 0x85, 0xc9, 0xa2,
+			0x8c, 0xa8, 0x96, 0x66
+		};
+		static const char credentials[] = "\xe3\x83\x9e\xe3\x83\x88\xe3\x83\xaa\xe3\x83\x83\xe3\x82\xaf\xe3\x82\xb9:example.org:TheMatrIX";
+		uint8_t key[SWITCH_MD5_DIGESTSIZE];
+		uint8_t buf[sizeof(request)] = { 0 };
+		switch_stun_packet_t *packet = (switch_stun_packet_t *)buf;
+		uint16_t unsigned_len = sizeof(request) - 24;	/* MESSAGE-INTEGRITY takes the last 24 bytes */
+
+		switch_md5(key, credentials, strlen(credentials));
+		fst_xcheck(switch_stun_packet_verify_integrity_key(request, sizeof(request), key, sizeof(key)) == SWITCH_STATUS_SUCCESS,
+				   "the request verifies with its key");
+		fst_xcheck(switch_stun_packet_verify_integrity_key(request, sizeof(request), key, sizeof(key) - 1) == SWITCH_STATUS_FALSE,
+				   "the request does not verify with a part of the key");
+
+		memcpy(buf, request, unsigned_len);
+		packet->header.length = htons((uint16_t)(unsigned_len - SWITCH_STUN_PACKET_MIN_LEN));
+		switch_stun_packet_attribute_add_integrity_key(packet, key, sizeof(key));
+		fst_xcheck(!memcmp(buf, request, sizeof(request)), "signing the same request produces the same bytes");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_without_challenge)
+	{
+		/* A server that does not ask for credentials gets one unsigned request, even when the credentials are set */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+		fst_check_string_equals(server.ip, server.server_ip);
+		fst_check(server.port != 0);
+		fst_check_int_equals(server.requests, 1);
+		fst_check_int_equals(server.signed_requests, 0);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth)
+	{
+		/* The second byte of the key made of "user:example.org:secret32" is zero. The nonce makes the length of
+		   the request exceed 255. */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char nonce[301] = "";
+
+		memset(nonce, 'n', sizeof(nonce) - 1);
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = nonce;
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(server.key[1], 0);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+		fst_check_string_equals(server.ip, server.server_ip);
+		fst_check(server.port != 0);
+		fst_check_int_equals(server.requests, 2);
+		fst_check_int_equals(server.signed_requests, 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth_stale_nonce)
+	{
+		/* After a 438 response the request is sent again with the nonce from that response */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.stale = 1;
+		server.nonce = "first";
+		server.stale_nonce = "second";
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+		fst_check_string_equals(server.ip, server.server_ip);
+		fst_check_int_equals(server.requests, 3);
+		fst_check_int_equals(server.signed_requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth_always_stale_nonce)
+	{
+		/* The second 438 response in a row ends the lookup */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.stale = 10;
+		server.nonce = "first";
+		server.stale_nonce = "second";
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Invalid Reply");
+		fst_check_int_equals(server.requests, 3);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth_wrong_password)
+	{
+		/* Rejected credentials are not sent again */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_lookup(&server, "secret32", "user", "wrong", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Unauthorized, username or password rejected");
+		fst_check(server.ip == NULL);
+		fst_check_int_equals(server.requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth_no_credentials)
+	{
+		/* Without credentials a 401 response ends the lookup */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_lookup(&server, "secret32", NULL, NULL, fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Unauthorized, username and password are not set");
+		fst_check_int_equals(server.requests, 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_auth_unsigned_response)
+	{
+		/* A success response to a signed request has to be signed as well */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.nonce = "first";
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Invalid Message Integrity");
+		fst_check(server.ip == NULL);
+		fst_check_int_equals(server.requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_parse_oversized_attribute_length)
+	{
+		/* A signed response with two attributes added after MESSAGE-INTEGRITY: SOFTWARE with a length that exceeds
+		   the packet, and another address. The parser must reject the packet. */
+		char ip[] = "192.0.2.1";
+		char other_ip[] = "203.0.113.9";
+		uint32_t len;
+
+		for (len = 0xfffc; len <= 0xffff; len++) {
+			uint8_t buf[512] = { 0 };
+			switch_stun_packet_t *packet = switch_stun_packet_build_header(SWITCH_STUN_BINDING_RESPONSE, NULL, buf);
+
+			switch_stun_packet_attribute_add_xor_binded_address(packet, ip, 5000, AF_INET);
+			switch_stun_packet_attribute_add_integrity(packet, "secret");
+			stun_server_add_attribute_header(packet, SWITCH_STUN_ATTR_SOFTWARE, (uint16_t)len);
+			switch_stun_packet_attribute_add_xor_binded_address(packet, other_ip, 5000, AF_INET);
+
+			packet = switch_stun_packet_parse(buf, (uint32_t)switch_stun_packet_length(packet));
+			fst_xcheck(packet == NULL, "an attribute longer than the packet is rejected");
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_oversized_realm)
+	{
+		/* A 401 response with REALM longer than the packet is rejected, with and without credentials */
+		int len;
+
+		for (len = 0xfffd; len <= 0xffff; len++) {
+			stun_server_t server = { 0 };
+			switch_status_t status;
+
+			server.challenge = 1;
+			server.nonce = "first";
+			server.oversized_realm = len;
+			status = stun_server_lookup(&server, "secret32", len == 0xffff ? NULL : "user", "secret32", fst_pool);
+
+			fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+			fst_check_string_equals(server.err, "Invalid STUN/ICE packet");
+			fst_check_int_equals(server.requests, 1);
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_empty_realm)
+	{
+		/* An empty REALM at the end of the largest accepted response counts as no REALM */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.nonce = "first";
+		server.empty_realm = 1;
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Unauthorized, no realm or nonce received");
+		fst_check_int_equals(server.requests, 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_first_request)
+	{
+		/* The first request has no attributes when there are credentials and a random username otherwise */
+		stun_server_t with_credentials = { 0 };
+		stun_server_t without_credentials = { 0 };
+
+		stun_server_lookup(&with_credentials, "secret32", "user", "secret32", fst_pool);
+		stun_server_lookup(&without_credentials, "secret32", NULL, NULL, fst_pool);
+
+		fst_check_int_equals(with_credentials.first_request_len, SWITCH_STUN_PACKET_MIN_LEN);
+		fst_check_int_equals(without_credentials.first_request_len, SWITCH_STUN_PACKET_MIN_LEN + 4 + 32);
+		fst_check_string_equals(with_credentials.ip, with_credentials.server_ip);
+		fst_check_string_equals(without_credentials.ip, without_credentials.server_ip);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_truncated_response)
+	{
+		/* The value of the last attribute is missing */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.truncate = 4;
+		status = stun_server_lookup(&server, "secret32", NULL, NULL, fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_FALSE);
+		fst_check_string_equals(server.err, "Invalid STUN/ICE packet");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_lookup_duplicate_challenge)
+	{
+		/* The second copy of the 401 response arrives after the signed request is sent and is not taken for its reply */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.duplicate = 1;
+		server.nonce = "first";
+		status = stun_server_lookup(&server, "secret32", "user", "secret32", fst_pool);
+
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+		fst_check_string_equals(server.ip, server.server_ip);
+		fst_check_int_equals(server.requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_set_escaped_password)
+	{
+		/* The password is p"/>&32&x, the last ampersand is not escaped in the file */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char *value;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_start(&server, "p\"/>&32&x", fst_pool);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+
+		if (status == SWITCH_STATUS_SUCCESS) {
+			stun_server_preprocess(&server, "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_escaped=$${stun_test_server}\" username=\"&#117;ser\" password=\"p&quot;/&gt;&amp;32&x\"/>\n", fst_pool);
+		}
+
+		stun_server_stop(&server);
+
+		value = switch_core_get_variable_pdup("stun_test_escaped", fst_pool);
+		fst_check_string_equals(value, server.server_ip);
+		fst_check_int_equals(server.requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_set_escaped_variable)
+	{
+		/* The value of a variable is decoded as well, the password is ab"cd */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char *value;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_start(&server, "ab\"cd", fst_pool);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+
+		if (status == SWITCH_STATUS_SUCCESS) {
+			switch_core_set_variable("stun_test_password", "ab&quot;cd");
+			stun_server_preprocess(&server, "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_decoded=$${stun_test_server}\" username=\"user\" password=\"$${stun_test_password}\"/>\n", fst_pool);
+		}
+
+		stun_server_stop(&server);
+
+		value = switch_core_get_variable_pdup("stun_test_decoded", fst_pool);
+		fst_check_string_equals(value, server.server_ip);
+		fst_check_int_equals(server.requests, 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_set_auth)
+	{
+		/* username and password are taken from the stun-set line, on either side of data, and may hold variables */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char *text = NULL;
+		char *after;
+		char *before;
+		char *variable;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_start(&server, "secret32", fst_pool);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+
+		if (status == SWITCH_STATUS_SUCCESS) {
+			text = stun_server_preprocess(&server,
+										  "<X-PRE-PROCESS cmd=\"set\" data=\"stun_test_password=secret32\"/>\n"
+										  "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_after=$${stun_test_server}\" username=\"user\" password=\"secret32\"/>\n"
+										  "<X-PRE-PROCESS cmd=\"stun-set\" password = \"secret32\" username=\"user\" data=\"stun_test_before=$${stun_test_server}\"/>\n"
+										  "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_variable=$${stun_test_server}\" username=\"user\" password=\"$${stun_test_password}\"/>\n",
+										  fst_pool);
+		}
+
+		stun_server_stop(&server);
+
+		after = switch_core_get_variable_pdup("stun_test_after", fst_pool);
+		before = switch_core_get_variable_pdup("stun_test_before", fst_pool);
+		variable = switch_core_get_variable_pdup("stun_test_variable", fst_pool);
+
+		fst_check_string_equals(after, server.server_ip);
+		fst_check_string_equals(before, server.server_ip);
+		fst_check_string_equals(variable, server.server_ip);
+		fst_check_int_equals(server.requests, 6);
+		fst_check_int_equals(server.signed_requests, 3);
+		fst_check_string_equals(text, "<document>\n</document>\n");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_set_no_credentials)
+	{
+		/* Without the attributes a server that asks for credentials leaves the variable unset */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char *value;
+
+		server.challenge = 1;
+		server.sign = 1;
+		server.nonce = "first";
+		status = stun_server_start(&server, "secret32", fst_pool);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+
+		if (status == SWITCH_STATUS_SUCCESS) {
+			stun_server_preprocess(&server, "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_unset=$${stun_test_server}\"/>\n", fst_pool);
+		}
+
+		stun_server_stop(&server);
+
+		value = switch_core_get_variable_pdup("stun_test_unset", fst_pool);
+		fst_check(value == NULL);
+		fst_check_int_equals(server.requests, 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_stun_set_without_challenge)
+	{
+		/* A line with data alone works with a server that does not ask for credentials */
+		stun_server_t server = { 0 };
+		switch_status_t status;
+		char *value;
+
+		status = stun_server_start(&server, "secret32", fst_pool);
+		fst_check_int_equals(status, SWITCH_STATUS_SUCCESS);
+
+		if (status == SWITCH_STATUS_SUCCESS) {
+			stun_server_preprocess(&server, "<X-PRE-PROCESS cmd=\"stun-set\" data=\"stun_test_open = $${stun_test_server}\"/>\n", fst_pool);
+		}
+
+		stun_server_stop(&server);
+
+		value = switch_core_get_variable_pdup("stun_test_open", fst_pool);
+		fst_check_string_equals(value, server.server_ip);
+		fst_check_int_equals(server.requests, 1);
 	}
 	FST_TEST_END()
 }

@@ -80,6 +80,8 @@ static const struct value_mapping ATTR_TYPES[] = {
 	{SWITCH_STUN_ATTR_DESTINATION_ADDRESS, "DESTINATION_ADDRESS"},
 	{SWITCH_STUN_ATTR_SOURCE_ADDRESS2, "SOURCE_ADDRESS2"},
 	{SWITCH_STUN_ATTR_DATA, "DATA"},
+	{SWITCH_STUN_ATTR_REALM, "REALM"},
+	{SWITCH_STUN_ATTR_NONCE, "NONCE"},
 	{SWITCH_STUN_ATTR_OPTIONS, "OPTIONS"},
 	{SWITCH_STUN_ATTR_PRIORITY, "PRIORITY"},
 	{SWITCH_STUN_ATTR_USE_CAND, "USE_CAND"},
@@ -103,10 +105,24 @@ static const struct value_mapping ERROR_TYPES[] = {
 	{SWITCH_STUN_ERROR_INTEGRITY_CHECK_FAILURE, "INTEGRITY_CHECK_FAILURE"},
 	{SWITCH_STUN_ERROR_MISSING_USERNAME, "MISSING_USERNAME"},
 	{SWITCH_STUN_ERROR_USE_TLS, "USE_TLS"},
+	{SWITCH_STUN_ERROR_STALE_NONCE, "STALE_NONCE"},
 	{SWITCH_STUN_ERROR_SERVER_ERROR, "SERVER_ERROR"},
 	{SWITCH_STUN_ERROR_GLOBAL_FAILURE, "GLOBAL_FAILURE"},
 	{0, 0}
 };
+
+/* Longest username, realm and nonce, taken together, that fit in the request buffer of switch_stun_lookup_auth() */
+#define STUN_AUTH_STRINGS_MAX_LEN 1400
+
+/* Long-term credentials (RFC 5389, section 10.2) with the realm and nonce received from the server */
+typedef struct {
+	const char *username;
+	const char *password;
+	char *realm;
+	char *nonce;
+	uint8_t key[SWITCH_MD5_DIGESTSIZE];
+	int attempts;
+} stun_auth_t;
 
 static void v6_xor(uint8_t *addr, const uint8_t *transaction_id)
 {
@@ -207,7 +223,7 @@ SWITCH_DECLARE(switch_stun_packet_t *) switch_stun_packet_parse(uint8_t *buf, ui
 
 	switch_stun_packet_first_attribute(packet, attr);
 	do {
-		int16_t alen;
+		uint32_t alen;
 
 		if (bytes_left < 4) return NULL;
 		
@@ -215,9 +231,10 @@ SWITCH_DECLARE(switch_stun_packet_t *) switch_stun_packet_parse(uint8_t *buf, ui
 		attr->type = ntohs(attr->type);
 		bytes_left -= 4;		/* attribute header consumed */
 
-		alen = switch_stun_attribute_padded_length(attr);
+		/* The value is padded to a multiple of 4 bytes */
+		alen = (attr->length + 3u) & ~3u;
 		
-		if (alen > (int)bytes_left || alen < 0) {
+		if (alen > bytes_left) {
 			/*
 			 * Note we simply don't "break" here out of the loop anymore because
 			 * we don't want the upper layers to have to deal with attributes without a value
@@ -571,17 +588,21 @@ SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_priority(switch_stun_pa
 
 SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_integrity(switch_stun_packet_t *packet, const char *pass)
 {
+	return switch_stun_packet_attribute_add_integrity_key(packet, (const uint8_t *) pass, (uint32_t) strlen(pass));
+}
+
+SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_integrity_key(switch_stun_packet_t *packet, const uint8_t *key, uint32_t key_len)
+{
 	switch_stun_packet_attribute_t *attribute;
-	uint16_t xlen;
+	uint16_t length = ntohs(packet->header.length);
 
-	attribute = (switch_stun_packet_attribute_t *) ((uint8_t *) & packet->first_attribute + ntohs(packet->header.length));
+	attribute = (switch_stun_packet_attribute_t *) ((uint8_t *) & packet->first_attribute + length);
 	attribute->type = htons(SWITCH_STUN_ATTR_MESSAGE_INTEGRITY);
-	attribute->length = htons(20);
+	attribute->length = htons(SHA_DIGEST_LENGTH);
 
-	xlen = ntohs(packet->header.length) + sizeof(switch_stun_packet_header_t);
-	packet->header.length += htons(sizeof(switch_stun_packet_attribute_t)) + attribute->length;
+	packet->header.length = htons((uint16_t) (length + sizeof(switch_stun_packet_attribute_t) + SHA_DIGEST_LENGTH));
 
-	HMAC(EVP_sha1(), (unsigned char *)pass, (int)strlen(pass), (void *)packet, xlen, (void *)attribute->value, NULL);
+	HMAC(EVP_sha1(), key, (int) key_len, (void *) packet, length + sizeof(switch_stun_packet_header_t), (void *) attribute->value, NULL);
 
 	return 1;
 }
@@ -747,6 +768,15 @@ static switch_bool_t stun_wire_attr_bounds(const switch_stun_packet_attribute_t 
 
 SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity(const uint8_t *pkt, uint32_t len, const char *pass)
 {
+	if (zstr(pass)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return switch_stun_packet_verify_integrity_key(pkt, len, (const uint8_t *) pass, (uint32_t) strlen(pass));
+}
+
+SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity_key(const uint8_t *pkt, uint32_t len, const uint8_t *key, uint32_t key_len)
+{
 	uint8_t copy[1500];
 	switch_stun_packet_t *packet;
 	switch_stun_packet_attribute_t *attr;
@@ -758,7 +788,7 @@ SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity(const uint8_
 	uint16_t hashed_length;
 	unsigned char digest[SHA_DIGEST_LENGTH];
 
-	if (!pkt || zstr(pass) || len < SWITCH_STUN_PACKET_MIN_LEN || len > sizeof(copy)) {
+	if (!pkt || !key || !key_len || len < SWITCH_STUN_PACKET_MIN_LEN || len > sizeof(copy)) {
 		return SWITCH_STATUS_FALSE;
 	}
 
@@ -813,7 +843,7 @@ SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity(const uint8_
 	hashed_length = (uint16_t) (mi_off - sizeof(switch_stun_packet_header_t) + sizeof(switch_stun_packet_attribute_t) + SHA_DIGEST_LENGTH);
 	packet->header.length = htons(hashed_length);
 
-	HMAC(EVP_sha1(), (const unsigned char *) pass, (int) strlen(pass), copy, mi_off, digest, NULL);
+	HMAC(EVP_sha1(), key, (int) key_len, copy, mi_off, digest, NULL);
 
 	if (CRYPTO_memcmp(digest, mi->value, SHA_DIGEST_LENGTH) != 0) {
 		return SWITCH_STATUS_FALSE;
@@ -835,26 +865,96 @@ SWITCH_DECLARE(char *) switch_stun_host_lookup(const char *host, switch_memory_p
 
 }
 
+static void stun_packet_add_string(switch_stun_packet_t *packet, switch_stun_attribute_t type, const char *value)
+{
+	switch_stun_packet_attribute_t *attribute;
+	uint16_t length = ntohs(packet->header.length);
+	uint16_t value_len = (uint16_t) strlen(value);
+
+	attribute = (switch_stun_packet_attribute_t *) ((uint8_t *) & packet->first_attribute + length);
+	attribute->type = htons((uint16_t) type);
+	attribute->length = htons(value_len);
+	memcpy(attribute->value, value, value_len);
+
+	/* The value is padded to a multiple of 4 bytes */
+	packet->header.length = htons((uint16_t) (length + sizeof(switch_stun_packet_attribute_t) + ((value_len + 3) & ~3)));
+}
+
+/* Handles an error response to a request of switch_stun_lookup_auth(). Returns SWITCH_STATUS_SUCCESS when auth is filled in
+   and the request has to be sent again with it, or SWITCH_STATUS_FALSE with a description in err. */
+static switch_status_t stun_auth_challenge(stun_auth_t *auth, uint32_t error_code, char *realm, char *nonce, char **err, switch_memory_pool_t *pool)
+{
+	char *credentials;
+
+	if (error_code == SWITCH_STUN_ERROR_UNAUTHORIZED && auth->attempts) {
+		*err = "Unauthorized, username or password rejected";
+
+		return SWITCH_STATUS_FALSE;
+	}
+
+	/* 438 (Stale Nonce) is accepted once, as an answer to a request that carried a nonce */
+	if (error_code != SWITCH_STUN_ERROR_UNAUTHORIZED && (error_code != SWITCH_STUN_ERROR_STALE_NONCE || auth->attempts != 1)) {
+		*err = "Invalid Reply";
+
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (zstr(auth->username) || zstr(auth->password)) {
+		*err = "Unauthorized, username and password are not set";
+
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (zstr(realm) || zstr(nonce)) {
+		*err = "Unauthorized, no realm or nonce received";
+
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (strlen(auth->username) + strlen(realm) + strlen(nonce) > STUN_AUTH_STRINGS_MAX_LEN) {
+		*err = "Unauthorized, credentials are too long";
+
+		return SWITCH_STATUS_FALSE;
+	}
+
+	auth->realm = realm;
+	auth->nonce = nonce;
+	auth->attempts++;
+
+	credentials = switch_core_sprintf(pool, "%s:%s:%s", auth->username, realm, auth->password);
+	switch_md5(auth->key, credentials, strlen(credentials));
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_stun_lookup(char **ip,
 												   switch_port_t *port, char *stunip, switch_port_t stunport, char **err, switch_memory_pool_t *pool)
 {
+	return switch_stun_lookup_auth(ip, port, stunip, stunport, NULL, NULL, err, pool);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_stun_lookup_auth(char **ip, switch_port_t *port, char *stunip, switch_port_t stunport,
+														const char *username, const char *password, char **err, switch_memory_pool_t *pool)
+{
 	switch_sockaddr_t *local_addr = NULL, *remote_addr = NULL, *from_addr = NULL;
 	switch_socket_t *sock = NULL;
-	uint8_t buf[260] = { 0 };
-	uint8_t *start = buf;
+	uint8_t buf[1500];
+	uint8_t *start;
 	void *end_buf;
 	switch_stun_packet_t *packet;
 	switch_stun_packet_attribute_t *attr;
 	switch_size_t bytes = 0;
-	char username[33] = { 0 };
-	char rip[50] = { 0 };
-	uint16_t rport = 0;
+	char random_username[33] = { 0 };
 	switch_time_t started = 0;
 	int funny = 0;
-	int size = sizeof(buf);
+	stun_auth_t auth = { 0 };
 	switch_status_t res;
+	switch_status_t status = SWITCH_STATUS_FALSE;
 
 	switch_assert(err);
+
+	auth.username = username;
+	auth.password = password;
 
 	if (*err && !strcmp(*err, "funny")) {
 		funny = 1;
@@ -889,101 +989,165 @@ SWITCH_DECLARE(switch_status_t) switch_stun_lookup(char **ip,
 		return SWITCH_STATUS_FALSE;
 	}
 
-	if (funny) {
-		*start++ = 0;
-		*start++ = 0;
-		*start++ = 0x22;
-		*start++ = 0x22;
-	}
-
 	switch_socket_opt_set(sock, SWITCH_SO_NONBLOCK, TRUE);
-	packet = switch_stun_packet_build_header(SWITCH_STUN_BINDING_REQUEST, NULL, start);
-	switch_stun_random_string(username, 32, NULL);
-	switch_stun_packet_attribute_add_username(packet, username, 32);
-	bytes = switch_stun_packet_length(packet);
-
-	if (funny) {
-		packet = (switch_stun_packet_t *) buf;
-		bytes += 4;
-		buf[bytes++] = 0;
-		buf[bytes++] = 0;
-		buf[bytes++] = 0;
-		buf[bytes++] = 0;
-	}
-
-	switch_socket_sendto(sock, remote_addr, 0, (void *) packet, &bytes);
-	started = switch_micro_time_now();
 
 	*ip = NULL;
 	*port = 0;
 
+	/* Every request goes out of the same socket: a server may tie the nonce to the address and port it was sent to */
 	for (;;) {
-		bytes = sizeof(buf);
-		if (switch_socket_recvfrom(from_addr, sock, 0, (char *) &buf, &bytes) == SWITCH_STATUS_SUCCESS && bytes > 0) {
+		switch_status_t integrity = SWITCH_STATUS_SUCCESS;
+		uint32_t error_code = 0;
+		char *realm = NULL;
+		char *nonce = NULL;
+		char rip[50] = { 0 };
+		uint16_t rport = 0;
+		uint32_t size;
+		char id[12];
+
+		memset(buf, 0, sizeof(buf));
+		start = buf;
+
+		if (funny) {
+			*start++ = 0;
+			*start++ = 0;
+			*start++ = 0x22;
+			*start++ = 0x22;
+		}
+
+		packet = switch_stun_packet_build_header(SWITCH_STUN_BINDING_REQUEST, NULL, start);
+		memcpy(id, packet->header.id, sizeof(id));
+
+		if (auth.attempts) {
+			stun_packet_add_string(packet, SWITCH_STUN_ATTR_USERNAME, auth.username);
+			stun_packet_add_string(packet, SWITCH_STUN_ATTR_REALM, auth.realm);
+			stun_packet_add_string(packet, SWITCH_STUN_ATTR_NONCE, auth.nonce);
+			switch_stun_packet_attribute_add_integrity_key(packet, auth.key, sizeof(auth.key));
+		} else if (zstr(auth.username) || zstr(auth.password)) {
+			/* With credentials the first request has no username, the server asks for them */
+			switch_stun_random_string(random_username, 32, NULL);
+			switch_stun_packet_attribute_add_username(packet, random_username, 32);
+		}
+
+		bytes = switch_stun_packet_length(packet);
+
+		if (funny) {
+			packet = (switch_stun_packet_t *) buf;
+			bytes += 4;
+			buf[bytes++] = 0;
+			buf[bytes++] = 0;
+			buf[bytes++] = 0;
+			buf[bytes++] = 0;
+		}
+
+		switch_socket_sendto(sock, remote_addr, 0, (void *) packet, &bytes);
+		started = switch_micro_time_now();
+
+		/* A reply carries the transaction id of its request, any other packet is ignored */
+		for (;;) {
+			bytes = sizeof(buf);
+			if (switch_socket_recvfrom(from_addr, sock, 0, (char *) &buf, &bytes) == SWITCH_STATUS_SUCCESS &&
+				bytes >= (switch_size_t) (start - buf) + SWITCH_STUN_PACKET_MIN_LEN &&
+				!memcmp(((switch_stun_packet_t *) start)->header.id, id, sizeof(id))) {
+				break;
+			}
+
+			if (((unsigned int)((switch_micro_time_now() - started) / 1000)) > 5000) {
+				*err = "Timeout";
+				switch_socket_shutdown(sock, SWITCH_SHUTDOWN_READWRITE);
+				switch_socket_close(sock);
+
+				return SWITCH_STATUS_TIMEOUT;
+			}
+			switch_cond_next();
+		}
+
+		size = (uint32_t) (bytes - (start - buf));
+
+		if (auth.attempts) {
+			integrity = switch_stun_packet_verify_integrity_key(start, size, auth.key, sizeof(auth.key));
+		}
+
+		packet = switch_stun_packet_parse(start, size);
+		if (!packet) {
+			*err = "Invalid STUN/ICE packet";
 			break;
 		}
 
-		if (((unsigned int)((switch_micro_time_now() - started) / 1000)) > 5000) {
-			*err = "Timeout";
-			switch_socket_shutdown(sock, SWITCH_SHUTDOWN_READWRITE);
-			switch_socket_close(sock);
+		end_buf = buf + ((sizeof(buf) > SWITCH_STUN_PACKET_MIN_LEN + packet->header.length) ? SWITCH_STUN_PACKET_MIN_LEN + packet->header.length : sizeof(buf));
 
-			return SWITCH_STATUS_TIMEOUT;
+		switch_stun_packet_first_attribute(packet, attr);
+		switch_assert(attr);
+
+		do {
+			switch (attr->type) {
+			case SWITCH_STUN_ATTR_MAPPED_ADDRESS:
+				if (funny) {
+					switch_stun_ip_t *tmp = (switch_stun_ip_t *) attr->value;
+					tmp->address ^= ntohl(0xabcdabcd);
+				}
+
+				switch_stun_packet_attribute_get_mapped_address(attr, rip, sizeof(rip), &rport);
+				break;
+			case SWITCH_STUN_ATTR_XOR_MAPPED_ADDRESS:
+				switch_stun_packet_attribute_get_xor_mapped_address(attr, &packet->header, rip, sizeof(rip), &rport);
+				break;
+			case SWITCH_STUN_ATTR_USERNAME:
+				switch_stun_packet_attribute_get_username(attr, random_username, 32);
+				break;
+			case SWITCH_STUN_ATTR_ERROR_CODE:
+				if (attr->length >= sizeof(uint32_t)) {
+					switch_stun_error_code_t *error = (switch_stun_error_code_t *) attr->value;
+					error_code = (error->code * 100) + error->number;
+				}
+				break;
+			case SWITCH_STUN_ATTR_REALM:
+				if (attr->length) {
+					realm = switch_core_strndup(pool, attr->value, attr->length);
+				}
+				break;
+			case SWITCH_STUN_ATTR_NONCE:
+				if (attr->length) {
+					nonce = switch_core_strndup(pool, attr->value, attr->length);
+				}
+				break;
+			}
+
+		} while (switch_stun_packet_next_attribute(attr, end_buf));
+
+		if (packet->header.type == SWITCH_STUN_BINDING_RESPONSE) {
+			if (integrity == SWITCH_STATUS_SUCCESS) {
+				*ip = switch_core_strdup(pool, rip);
+				*port = rport;
+				status = SWITCH_STATUS_SUCCESS;
+			} else {
+				*err = "Invalid Message Integrity";
+			}
+			break;
 		}
-		switch_cond_next();
+
+		if (packet->header.type != SWITCH_STUN_BINDING_ERROR_RESPONSE) {
+			*err = "Invalid Reply";
+			break;
+		}
+
+		if (stun_auth_challenge(&auth, error_code, realm, nonce, err, pool) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
 	}
 
 	switch_socket_close(sock);
 
-	if (funny) {
-		size -= 4;
-	}
-
-	packet = switch_stun_packet_parse(start, size);
-	if (!packet) {
-		*err = "Invalid STUN/ICE packet";
-
-		return SWITCH_STATUS_FALSE;
-	}
-
-	end_buf = buf + ((sizeof(buf) > SWITCH_STUN_PACKET_MIN_LEN + packet->header.length) ? SWITCH_STUN_PACKET_MIN_LEN + packet->header.length : sizeof(buf));
-
-	switch_stun_packet_first_attribute(packet, attr);
-	switch_assert(attr);
-
-	do {
-		switch (attr->type) {
-		case SWITCH_STUN_ATTR_MAPPED_ADDRESS:
-			if (funny) {
-				switch_stun_ip_t *tmp = (switch_stun_ip_t *) attr->value;
-				tmp->address ^= ntohl(0xabcdabcd);
-			}
-
-			switch_stun_packet_attribute_get_mapped_address(attr, rip, sizeof(rip), &rport);
-			break;
-		case SWITCH_STUN_ATTR_XOR_MAPPED_ADDRESS:
-			switch_stun_packet_attribute_get_xor_mapped_address(attr, &packet->header, rip, sizeof(rip), &rport);
-			break;
-		case SWITCH_STUN_ATTR_USERNAME:
-			switch_stun_packet_attribute_get_username(attr, username, 32);
-			break;
-		}
-
-	} while (switch_stun_packet_next_attribute(attr, end_buf));
-
-	if (packet->header.type == SWITCH_STUN_BINDING_RESPONSE) {
-		*ip = switch_core_strdup(pool, rip);
-		*port = rport;
-
-		return SWITCH_STATUS_SUCCESS;
-	} else {
-		*err = "Invalid Reply";
-	}
-
-	return SWITCH_STATUS_FALSE;
+	return status;
 }
 
 SWITCH_DECLARE(switch_status_t) switch_stun_ip_lookup(char **external_ip, const char *sourceip, switch_memory_pool_t *external_pool)
+{
+	return switch_stun_ip_lookup_auth(external_ip, sourceip, NULL, NULL, external_pool);
+}
+
+SWITCH_DECLARE(switch_status_t) switch_stun_ip_lookup_auth(char **external_ip, const char *sourceip, const char *username, const char *password,
+														   switch_memory_pool_t *external_pool)
 {
 	switch_status_t status = SWITCH_STATUS_FALSE;
 	char *stun_ip = NULL;
@@ -1028,7 +1192,7 @@ SWITCH_DECLARE(switch_status_t) switch_stun_ip_lookup(char **external_ip, const 
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "STUN Failed! NO STUN SERVER\n");
 		}
 		else {
-			if ((switch_stun_lookup(&ip, &port, stun_ip, stun_port, &error, local_pool)) == SWITCH_STATUS_SUCCESS && ip && port) {
+			if ((switch_stun_lookup_auth(&ip, &port, stun_ip, stun_port, username, password, &error, local_pool)) == SWITCH_STATUS_SUCCESS && ip && port) {
 				*external_ip = switch_core_strdup(external_pool, ip);
 				status = SWITCH_STATUS_SUCCESS;
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "External ip address detected using STUN: %s\n", ip);
