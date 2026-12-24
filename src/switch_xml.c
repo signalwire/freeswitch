@@ -107,6 +107,11 @@ void globfree(glob_t *);
 #define SWITCH_XML_MAX_ENTITY_EXPANSION_DEPTH 20              /* Maximum recursion depth for entity expansion */
 #define SWITCH_XML_MAX_ENTITY_EXPANSION_COUNT 10000           /* Maximum number of entity expansions */
 
+/* The entities predefined in XML, each followed by its replacement */
+static const char *SWITCH_XML_PREDEFINED_ENT[] = { "lt;", "&#60;", "gt;", "&#62;", "quot;", "&#34;",
+	"apos;", "&#39;", "amp;", "&#38;", NULL
+};
+
 static void preprocess_exec_set(char *keyval)
 {
 	char *key = keyval;
@@ -143,7 +148,7 @@ static void preprocess_exec_set(char *keyval)
 	}
 }
 
-static void preprocess_stun_set(char *keyval)
+static void preprocess_stun_set(char *keyval, const char *username, const char *password)
 {
 	char *key = keyval;
 	char *val = strchr(keyval, '=');
@@ -165,7 +170,7 @@ static void preprocess_stun_set(char *keyval)
 
 		switch_core_new_memory_pool(&pool);
 
-		if (switch_stun_ip_lookup(&external_ip, val, pool) == SWITCH_STATUS_SUCCESS) {
+		if (switch_stun_ip_lookup_auth(&external_ip, val, username, password, pool) == SWITCH_STATUS_SUCCESS) {
 			if (!zstr(external_ip)) {
 				char *tmp = external_ip;
 				tmp = &tmp[strlen(tmp) - 1];
@@ -1459,6 +1464,95 @@ static FILE *preprocess_glob(const char *cwd, const char *pattern, FILE *write_f
 	return write_fd;
 }
 
+/* Copies the value of name="value" out of the attributes of a tag. Returns NULL when there is no such attribute. */
+static char *preprocess_get_attribute(const char *attributes, const char *name, switch_memory_pool_t *pool)
+{
+	const char *p = attributes;
+
+	while (!zstr(p)) {
+		const char *attribute;
+		const char *value;
+		switch_size_t attribute_len;
+		switch_size_t value_len;
+
+		p += strspn(p, SWITCH_XML_WS);
+		attribute = p;
+		attribute_len = strcspn(p, SWITCH_XML_WS "=\"");
+		p += attribute_len;
+		p += strspn(p, SWITCH_XML_WS);
+
+		if (*p != '=') {
+			/* Not followed by a value */
+			if (*p && !attribute_len) {
+				p++;
+			}
+
+			continue;
+		}
+
+		p++;
+		p += strspn(p, SWITCH_XML_WS);
+
+		if (*p != '"') {
+			continue;
+		}
+
+		value = p + 1;
+		value_len = strcspn(value, "\"");
+
+		if (attribute_len == strlen(name) && !strncasecmp(attribute, name, attribute_len)) {
+			return switch_core_strndup(pool, value, value_len);
+		}
+
+		p = value + value_len;
+
+		if (*p) {
+			p++;
+		}
+	}
+
+	return NULL;
+}
+
+/* The same as preprocess_get_attribute() with the XML escapes in the value decoded */
+static char *preprocess_get_decoded_attribute(const char *attributes, const char *name, switch_memory_pool_t *pool)
+{
+	char *value = preprocess_get_attribute(attributes, name, pool);
+	char *decoded;
+
+	if (zstr(value)) {
+		return value;
+	}
+
+	decoded = switch_xml_decode(value, (char **) SWITCH_XML_PREDEFINED_ENT, '&');
+
+	if (decoded != value) {
+		value = switch_core_strdup(pool, decoded);
+		free(decoded);
+	}
+
+	return value;
+}
+
+/* Handles the attributes of <X-PRE-PROCESS cmd="stun-set" data="name=stun:host" username="user" password="secret"/>,
+   username and password are optional and may contain XML escapes */
+static void preprocess_stun_set_attributes(const char *attributes)
+{
+	switch_memory_pool_t *pool;
+	char *data;
+
+	switch_core_new_memory_pool(&pool);
+
+	if ((data = preprocess_get_attribute(attributes, "data", pool))) {
+		char *username = preprocess_get_decoded_attribute(attributes, "username", pool);
+		char *password = preprocess_get_decoded_attribute(attributes, "password", pool);
+
+		preprocess_stun_set(data, username, password);
+	}
+
+	switch_core_destroy_memory_pool(&pool);
+}
+
 static int preprocess(const char *cwd, const char *file, FILE *write_fd, int rlevel)
 {
 	FILE *read_fd = NULL;
@@ -1553,6 +1647,11 @@ static int preprocess(const char *cwd, const char *file, FILE *write_fd, int rle
 				*e++ = '\0';
 			}
 
+			if (!strcasecmp(tcmd, "stun-set")) {
+				preprocess_stun_set_attributes(e);
+				continue;
+			}
+
 			if (!(targ = (char *) switch_stristr("data", e))) {
 				continue;
 			}
@@ -1592,8 +1691,6 @@ static int preprocess(const char *cwd, const char *file, FILE *write_fd, int rle
 
 			} else if (!strcasecmp(tcmd, "exec-set")) {
 				preprocess_exec_set(targ);
-			} else if (!strcasecmp(tcmd, "stun-set")) {
-				preprocess_stun_set(targ);
 			} else if (!strcasecmp(tcmd, "env-set")) {
 				preprocess_env_set(targ);
 			} else if (!strcasecmp(tcmd, "include")) {
@@ -1657,7 +1754,7 @@ static int preprocess(const char *cwd, const char *file, FILE *write_fd, int rle
 				} else if (!strcasecmp(cmd, "exec-set")) {
 					preprocess_exec_set(arg);
 				} else if (!strcasecmp(cmd, "stun-set")) {
-					preprocess_stun_set(arg);
+					preprocess_stun_set(arg, NULL, NULL);
 				} else if (!strcasecmp(cmd, "include")) {
 					preprocess_glob(cwd, arg, write_fd, rlevel + 1);
 				} else if (!strcasecmp(cmd, "exec")) {
@@ -2948,16 +3045,13 @@ SWITCH_DECLARE(const char *) switch_xml_error(switch_xml_t xml)
 /* returns a new empty switch_xml structure with the given root tag name */
 SWITCH_DECLARE(switch_xml_t) switch_xml_new(const char *name)
 {
-	static const char *ent[] = { "lt;", "&#60;", "gt;", "&#62;", "quot;", "&#34;",
-		"apos;", "&#39;", "amp;", "&#38;", NULL
-	};
 	switch_xml_root_t root = (switch_xml_root_t) switch_must_malloc(sizeof(struct switch_xml_root));
 
 	memset(root, '\0', sizeof(struct switch_xml_root));
 	root->xml.name = (char *) name;
 	root->cur = &root->xml;
 	strcpy(root->err, root->xml.txt = (char *) "");
-	root->ent = (char **) memcpy(switch_must_malloc(sizeof(ent)), ent, sizeof(ent));
+	root->ent = (char **) memcpy(switch_must_malloc(sizeof(SWITCH_XML_PREDEFINED_ENT)), SWITCH_XML_PREDEFINED_ENT, sizeof(SWITCH_XML_PREDEFINED_ENT));
 	root->attr = root->pi = (char ***) (root->xml.attr = SWITCH_XML_NIL);
 	return &root->xml;
 }

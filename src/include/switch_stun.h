@@ -79,6 +79,8 @@ typedef enum {
 	SWITCH_STUN_ATTR_DESTINATION_ADDRESS = 0x0011,	/* Address */
 	SWITCH_STUN_ATTR_SOURCE_ADDRESS2 = 0x0012,	/* Address */
 	SWITCH_STUN_ATTR_DATA = 0x0013,	/* ByteString */
+	SWITCH_STUN_ATTR_REALM = 0x0014,	/* ByteString */
+	SWITCH_STUN_ATTR_NONCE = 0x0015,	/* ByteString */
 	SWITCH_STUN_ATTR_MESSAGE_INTEGRITY_SHA256 = 0x001c,	/* ByteString, 16-32 bytes (RFC 8489) */
 	SWITCH_STUN_ATTR_OPTIONS = 0x8001,	/* UInt32 */
 	SWITCH_STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020,   /* Address */
@@ -107,6 +109,7 @@ typedef enum {
 	SWITCH_STUN_ERROR_INTEGRITY_CHECK_FAILURE = 431,
 	SWITCH_STUN_ERROR_MISSING_USERNAME = 432,
 	SWITCH_STUN_ERROR_USE_TLS = 433,
+	SWITCH_STUN_ERROR_STALE_NONCE = 438,
 	SWITCH_STUN_ERROR_SERVER_ERROR = 500,
 	SWITCH_STUN_ERROR_GLOBAL_FAILURE = 600
 } switch_stun_error_t;
@@ -249,6 +252,15 @@ SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_xor_binded_address(swit
 SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_integrity(switch_stun_packet_t *packet, const char *pass);
 
 /*!
+  \brief Add a MESSAGE-INTEGRITY (HMAC-SHA1) packet attribute computed with a binary key
+  \param packet the packet to add the attribute to
+  \param key the HMAC key, may contain zero bytes
+  \param key_len the length of the key in bytes
+  \return true or false
+*/
+SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_integrity_key(switch_stun_packet_t *packet, const uint8_t *key, uint32_t key_len);
+
+/*!
   \brief Verify the MESSAGE-INTEGRITY (HMAC-SHA1) of a received STUN packet
   \param pkt the raw, unmodified (network byte order) packet bytes as received off the wire
   \param len the number of valid bytes in pkt
@@ -260,6 +272,16 @@ SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_integrity(switch_stun_p
         byte order in place, so a parsed buffer cannot be verified.
 */
 SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity(const uint8_t *pkt, uint32_t len, const char *pass);
+
+/*!
+  \brief Verify the MESSAGE-INTEGRITY (HMAC-SHA1) of a received STUN packet with a binary key
+  \param pkt the raw, unmodified (network byte order) packet bytes as received off the wire
+  \param len the number of valid bytes in pkt
+  \param key the HMAC key, may contain zero bytes
+  \param key_len the length of the key in bytes
+  \return the same values as switch_stun_packet_verify_integrity()
+*/
+SWITCH_DECLARE(switch_status_t) switch_stun_packet_verify_integrity_key(const uint8_t *pkt, uint32_t len, const uint8_t *key, uint32_t key_len);
 SWITCH_DECLARE(uint32_t) switch_crc32_8bytes(const void* data, size_t length);
 SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_fingerprint(switch_stun_packet_t *packet);
 SWITCH_DECLARE(uint8_t) switch_stun_packet_attribute_add_use_candidate(switch_stun_packet_t *packet);
@@ -281,6 +303,22 @@ SWITCH_DECLARE(switch_status_t) switch_stun_lookup(char **ip,
 												   switch_port_t *port, char *stunip, switch_port_t stunport, char **err, switch_memory_pool_t *pool);
 
 /*!
+  \brief Perform a stun lookup on a server that may require authentication
+  \param ip the local ip to use (replaced with stun results)
+  \param port the local port to use (replaced with stun results)
+  \param stunip the ip of the stun server
+  \param stunport the port of the stun server
+  \param username the username of the long-term credentials, or NULL
+  \param password the password of the long-term credentials, or NULL
+  \param err a pointer to describe errors
+  \param pool the memory pool to use
+  \return SUCCESS or FAIL
+  \note The credentials are used only when the server answers 401 (Unauthorized).
+*/
+SWITCH_DECLARE(switch_status_t) switch_stun_lookup_auth(char **ip, switch_port_t *port, char *stunip, switch_port_t stunport,
+														const char *username, const char *password, char **err, switch_memory_pool_t *pool);
+
+/*!
   \brief Perform a stun ip lookup
   \param external_ip replaced with stun results
   \param sourceip stun:, host: or an ip
@@ -288,6 +326,18 @@ SWITCH_DECLARE(switch_status_t) switch_stun_lookup(char **ip,
   \return SUCCESS or FAIL
 */
 SWITCH_DECLARE(switch_status_t) switch_stun_ip_lookup(char **external_ip, const char *sourceip, switch_memory_pool_t *external_pool);
+
+/*!
+  \brief Perform a stun ip lookup on a server that may require authentication
+  \param external_ip replaced with stun results
+  \param sourceip stun:, host: or an ip
+  \param username the username of the long-term credentials, or NULL
+  \param password the password of the long-term credentials, or NULL
+  \param external_pool the memory pool to use
+  \return SUCCESS or FAIL
+*/
+SWITCH_DECLARE(switch_status_t) switch_stun_ip_lookup_auth(char **external_ip, const char *sourceip, const char *username, const char *password,
+														   switch_memory_pool_t *external_pool);
 
 
 /*!
