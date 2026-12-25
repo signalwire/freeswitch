@@ -770,6 +770,21 @@ static int t38_tx_packet_handler(t38_core_state_t *s, void *user_data, const uin
 	return r < 0 ? r : 0;
 }
 
+/* The T.38 version agreed in the SDP */
+static int agreed_t38_version(pvt_t *pvt)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(pvt->session);
+	switch_t38_options_t *t38_options = switch_channel_get_private(channel, "t38_options");
+	int version = (t38_options) ? t38_options->T38FaxVersion : 0;
+
+	if (version < 0) {
+		version = 0;
+	} else if (version > 3) {
+		version = 3;
+	}
+	return version;
+}
+
 static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 {
 	switch_core_session_t *session;
@@ -862,6 +877,11 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 			}
 
 			pvt->t38_core = t38_terminal_get_t38_core_state(pvt->t38_state);
+			/* Run the agreed T.38 version. configure_t38() sets it only where we requested
+			   T.38. Where the far end did, we stayed at version 0 while it ran the version
+			   we answered with, and the two ends decoded each other's HDLC field types
+			   differently. */
+			t38_set_t38_version(pvt->t38_core, agreed_t38_version(pvt));
 
 			if (udptl_init(pvt->udptl_state, UDPTL_ERROR_CORRECTION_REDUNDANCY, fec_span, fec_entries,
 					(udptl_rx_packet_handler_t *) t38_core_rx_ifp_packet, (void *) pvt->t38_core) == NULL) {
@@ -943,7 +963,7 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 			span_log_set_level(t38_core_get_logging_state(pvt->t38_core), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
 		}
 
-		t38_set_t38_version(pvt->t38_core, 0);
+		t38_set_t38_version(pvt->t38_core, agreed_t38_version(pvt));
 
 		return SWITCH_STATUS_SUCCESS;
 	default:
