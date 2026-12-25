@@ -237,6 +237,166 @@ FST_CORE_BEGIN("./conf")
 			fst_check_string_equals(last_report_status, "Accepted");
 		}
 		FST_TEST_END()
+
+		/* Without process_chatplan, skip_global_process set to false by the sender does not take the
+		   message to the chatplan either. It used to, and a send there then ran the chatplan again
+		   for ever. */
+		FST_TEST_BEGIN(send_message_event_skip_false)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", TEST_PROTO);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "skip_global_process", "false");
+			switch_event_fire(&event);
+			wait_for(1, 1);
+
+			fst_check_int_equals(chatplan_runs, 0);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 1);
+		}
+		FST_TEST_END()
+
+		/* Without process_chatplan, an event for the GLOBAL_SMS dest_proto does not run the chatplan,
+		   so there is nothing it can be delivered to. */
+		FST_TEST_BEGIN(send_message_event_global_no_chatplan)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_fire(&event);
+			wait_for(0, 1);
+
+			fst_check_int_equals(chatplan_runs, 0);
+			fst_check_int_equals(deliveries, 0);
+			fst_check_int_equals(reports, 1);
+		}
+		FST_TEST_END()
+
+		/* With process_chatplan, the event runs the chatplan of its context once, and the send there
+		   delivers it once to the proto it names. Each pass through the core is reported: the event
+		   itself, and the message the send queued. */
+		FST_TEST_BEGIN(send_message_event_chatplan)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_fire(&event);
+			wait_for(1, 2);
+
+			fst_check_int_equals(chatplan_runs, 1);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 2);
+			fst_check_string_equals(last_report_status, "Accepted");
+		}
+		FST_TEST_END()
+
+		/* The send in the chatplan must not run the chatplan again, even when the event came with
+		   skip_global_process set to false. */
+		FST_TEST_BEGIN(send_message_event_chatplan_no_loop)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "skip_global_process", "false");
+			switch_event_fire(&event);
+			wait_for(1, 2);
+
+			fst_check_int_equals(chatplan_runs, 1);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 2);
+		}
+		FST_TEST_END()
+
+		/* skip_global_process set to true wins over process_chatplan. */
+		FST_TEST_BEGIN(send_message_event_chatplan_skip_wins)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "esl@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", TEST_PROTO);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "skip_global_process", "true");
+			switch_event_fire(&event);
+			wait_for(1, 1);
+
+			fst_check_int_equals(chatplan_runs, 0);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 1);
+		}
+		FST_TEST_END()
+
+		/* The chatplan of the context the event names runs: in the default context this message
+		   would only be counted, and not delivered. */
+		FST_TEST_BEGIN(send_message_event_chatplan_context)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "plain@example.org");
+
+			switch_event_del_header(event, "context");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "context", "other");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_fire(&event);
+			wait_for(1, 2);
+
+			fst_check_int_equals(chatplan_runs, 1);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 2);
+		}
+		FST_TEST_END()
+
+		/* A fire in the chatplan fires the message again, which is then delivered without the
+		   chatplan: process_chatplan is used up by the first pass. */
+		FST_TEST_BEGIN(send_message_event_chatplan_fire)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "fire@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", TEST_PROTO);
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_fire(&event);
+			wait_for(1, 2);
+
+			fst_check_int_equals(chatplan_runs, 1);
+			fst_check_int_equals(deliveries, 1);
+			fst_check_int_equals(reports, 2);
+		}
+		FST_TEST_END()
+
+		/* A delivery report never runs the chatplan, nor is it delivered again. */
+		FST_TEST_BEGIN(send_message_event_chatplan_report)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Nonblocking-Delivery", "true");
+			switch_event_fire(&event);
+			wait_for(0, 1);
+
+			fst_check_int_equals(chatplan_runs, 0);
+			fst_check_int_equals(deliveries, 0);
+			fst_check_int_equals(reports, 1);
+			fst_check_string_equals(last_report_status, "Accepted");
+		}
+		FST_TEST_END()
+
+		/* The same for the report of a blocking delivery. */
+		FST_TEST_BEGIN(send_message_event_chatplan_report_blocking)
+		{
+			switch_event_t *event = new_message(SWITCH_EVENT_CUSTOM, "SMS::SEND_MESSAGE", "send@example.org");
+
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "dest_proto", "GLOBAL_SMS");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "process_chatplan", "true");
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "Delivery-Failure", "false");
+			switch_event_fire(&event);
+			wait_for(0, 1);
+
+			fst_check_int_equals(chatplan_runs, 0);
+			fst_check_int_equals(deliveries, 0);
+			fst_check_int_equals(reports, 1);
+			fst_check_string_equals(last_report_status, "Success");
+		}
+		FST_TEST_END()
 	}
 	FST_MODULE_END()
 }

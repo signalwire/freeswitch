@@ -35,9 +35,29 @@
         </condition>
       </extension>
 
+      <extension name="fire">
+        <condition field="to" expression="^fire@">
+          <action application="smstest_count"/>
+          <action application="fire"/>
+          <action application="final"/>
+        </condition>
+      </extension>
+
       <extension name="any">
         <condition field="to" expression="^.*$">
           <action application="smstest_count"/>
+        </condition>
+      </extension>
+
+    </context>
+
+    <context name="other">
+
+      <extension name="send_all">
+        <condition field="to" expression="^.*$">
+          <action application="smstest_count"/>
+          <action application="send" data="smstest"/>
+          <action application="final"/>
         </condition>
       </extension>
 

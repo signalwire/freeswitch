@@ -75,8 +75,16 @@ static void event_handler(switch_event_t *event)
 	const char *dest_proto = switch_event_get_header(event, "dest_proto");
 	const char *check_failure = switch_event_get_header(event, "Delivery-Failure");
 	const char *check_nonblocking = switch_event_get_header(event, "Nonblocking-Delivery");
+	switch_bool_t is_report = (check_failure != NULL || switch_true(check_nonblocking));
+	switch_bool_t process_chatplan = !is_report && switch_true(switch_event_get_header(event, "process_chatplan"));
 
-	switch_event_add_header(event, SWITCH_STACK_BOTTOM, "skip_global_process", "true");
+	if (!process_chatplan) {
+		/* This is a custom event, which may hold more than one header of a name, and the first one
+		   counts: replace any skip_global_process the sender set, so that the message never reaches
+		   the chatplan, as was always intended. */
+		switch_event_del_header(event, "skip_global_process");
+		switch_event_add_header(event, SWITCH_STACK_BOTTOM, "skip_global_process", "true");
+	}
 
 	if (switch_true(check_failure)) {
 
@@ -91,6 +99,33 @@ static void event_handler(switch_event_t *event)
 	} else if ( check_nonblocking && switch_true(check_nonblocking) ) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_DEBUG, "SMS Delivery assumed successful due to being sent in non-blocking manner\n");
 		send_report(event, "Accepted");
+		return;
+	}
+
+	if (process_chatplan) {
+		switch_event_t *message = NULL;
+		const char *proto = switch_event_get_header(event, "proto");
+
+		/* The core runs the chatplan only for a message whose proto is set and is not global. */
+		if (zstr(proto) || switch_stristr("global", proto)) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+							  "process_chatplan needs a proto header which is not global, the chatplan will not run\n");
+		}
+
+		/* The sender asked for the chatplan of the event's context to handle the message, as it does
+		   for messages which come in from an endpoint. Chatplan applications such as set and send
+		   replace headers of the message, and the core keeps them in a header the event already
+		   has, such as skip_global_process or max_forwards: give the core a copy of the event on
+		   which, as on message events, adding a header replaces every header of that name. */
+		if (switch_event_dup(&message, event) != SWITCH_STATUS_SUCCESS) {
+			return;
+		}
+
+		switch_set_flag(message, EF_UNIQ_HEADERS);
+		/* Ask once: an application such as fire, which fires the message again, must not take it
+		   through the chatplan again. */
+		switch_event_del_header(message, "process_chatplan");
+		switch_core_chat_deliver(dest_proto, &message);
 		return;
 	}
 
