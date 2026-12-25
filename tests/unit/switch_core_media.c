@@ -138,6 +138,81 @@ FST_CORE_BEGIN("./conf")
 			}
 		}
 		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_copy_t38_options_version)
+		{
+			switch_core_session_t *session = NULL;
+			switch_channel_t *channel;
+			switch_status_t status;
+			switch_call_cause_t cause;
+			switch_t38_options_t offer;
+			switch_t38_options_t *local;
+			int i;
+
+			/* One row per T.38 passthru offer: the channel variable t38_passthru_max_version (NULL to
+			   leave it unset), the version offered by the other leg, and the version which must go out
+			   on this leg. Unset means version 0, as passthru has always sent. Out of range values are
+			   clamped to 0..3, and the offered version is never raised. */
+			struct {
+				const char *max_version;
+				uint16_t offered;
+				uint16_t expect;
+			} cases[] = {
+				{ NULL, 3, 0 },
+				{ "0",  3, 0 },
+				{ "3",  3, 3 },
+				{ "2",  3, 2 },
+				{ "3",  1, 1 },
+				{ "3",  0, 0 },
+				{ "7",  3, 3 },
+				{ "-1", 3, 0 },
+				{ "3",  2, 2 },
+			};
+
+			status = switch_ivr_originate(NULL, &session, &cause, "null/+15553334444", 2, NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL);
+			if (!session) {
+				fst_fail("failed to originate session");
+				goto copy_t38_options_done;
+			}
+			fst_xcheck(status == SWITCH_STATUS_SUCCESS, "originate must succeed");
+			channel = switch_core_session_get_channel(session);
+
+			for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+				memset(&offer, 0, sizeof(offer));
+				offer.T38FaxVersion = cases[i].offered;
+				offer.T38MaxBitRate = 14400;
+				offer.T38FaxMaxDatagram = 400;
+				offer.T38FaxRateManagement = "transferredTCF";
+				offer.T38FaxUdpEC = "t38UDPRedundancy";
+				offer.remote_ip = "192.0.2.1";
+				offer.remote_port = 4000 + i;
+
+				switch_channel_set_variable(channel, "t38_passthru_max_version", cases[i].max_version);
+				switch_core_media_copy_t38_options(&offer, session);
+
+				local = switch_channel_get_private(channel, "t38_options");
+				if (!local) {
+					fst_fail("copy_t38_options must leave t38_options on the channel");
+					continue;
+				}
+				fst_xcheck(local->T38FaxVersion == cases[i].expect,
+					switch_core_sprintf(fst_pool, "case %d: max %s, offered %d: expected version %d, got %d", i,
+						cases[i].max_version ? cases[i].max_version : "unset", cases[i].offered, cases[i].expect, local->T38FaxVersion));
+				fst_check_int_equals(local->T38MaxBitRate, 14400);
+				fst_check_int_equals(local->T38FaxMaxDatagram, 400);
+				fst_check_int_equals(local->remote_port, 4000 + i);
+				fst_check_string_equals(local->T38FaxRateManagement, "transferredTCF");
+				fst_check_string_equals(local->T38FaxUdpEC, "t38UDPRedundancy");
+				fst_check_string_equals(local->remote_ip, "192.0.2.1");
+			}
+
+		copy_t38_options_done:
+			if (session) {
+				switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
+				switch_core_session_rwunlock(session);
+			}
+		}
+		FST_TEST_END()
 	}
 	FST_SUITE_END()
 }
