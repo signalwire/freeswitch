@@ -1,0 +1,46 @@
+<?xml version="1.0"?>
+<document type="freeswitch/xml">
+
+  <section name="configuration" description="Various Configuration">
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+      </modules>
+    </configuration>
+  </section>
+
+  <section name="chatplan" description="Regex/XML Chatplan">
+    <context name="default">
+
+      <extension name="reply">
+        <condition field="to" expression="^reply@">
+          <action application="smstest_count"/>
+          <action application="reply" data="pong"/>
+          <action application="stop"/>
+        </condition>
+      </extension>
+
+      <extension name="send">
+        <condition field="to" expression="^send@">
+          <action application="smstest_count"/>
+          <action application="send" data="smstest"/>
+          <action application="final"/>
+        </condition>
+      </extension>
+
+      <extension name="set_dest_proto">
+        <condition field="to" expression="^setdp@">
+          <action application="smstest_count"/>
+          <action application="set" data="dest_proto=none"/>
+        </condition>
+      </extension>
+
+      <extension name="any">
+        <condition field="to" expression="^.*$">
+          <action application="smstest_count"/>
+        </condition>
+      </extension>
+
+    </context>
+  </section>
+</document>
