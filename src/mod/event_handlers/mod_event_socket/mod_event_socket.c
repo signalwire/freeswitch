@@ -170,6 +170,20 @@ SWITCH_DECLARE_GLOBAL_STRING_FUNC(set_pref_pass, prefs.password);
 static void *SWITCH_THREAD_FUNC listener_run(switch_thread_t *thread, void *obj);
 static switch_status_t launch_listener_thread(listener_t *listener);
 
+/* A client whose log or event queue is full has stopped reading: drop it without writing to it.
+ * socket_logger() and event_handler() call this with globals.listener_mutex held. kill_listener()
+ * sends a disconnect notice first, and to a client that does not read that send retries for up to
+ * 10 minutes, so every event and every new event socket connection waits for the mutex and
+ * FreeSWITCH hangs. Shutting the socket down is enough: the listener thread gets an error on its
+ * next send or recv, leaves its loop and removes the listener and closes the socket itself. */
+static void drop_listener(listener_t *l)
+{
+	switch_clear_flag(l, LFLAG_RUNNING);
+	if (l->sock) {
+		switch_socket_shutdown(l->sock, SWITCH_SHUTDOWN_READWRITE);
+	}
+}
+
 static switch_status_t socket_logger(const switch_log_node_t *node, switch_log_level_t level)
 {
 	listener_t *l;
@@ -195,7 +209,7 @@ static switch_status_t socket_logger(const switch_log_node_t *node, switch_log_l
 				if (++l->lost_logs > MAX_MISSED) {
 					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, 
 							"Killing listener because of too many lost log lines. Lost [%d] Queue size [%u/%u]!\n", l->lost_logs, qsize, MAX_QUEUE_LEN);
-					kill_listener(l, "killed listener because of lost log lines\n");
+					drop_listener(l);
 				}
 			}
 		}
@@ -399,7 +413,7 @@ static void event_handler(switch_event_t *event)
 							(int)qstatus, switch_strerror(qstatus, errbuf, sizeof(errbuf)), qsize, MAX_QUEUE_LEN, (qsize == MAX_QUEUE_LEN)?"Max queue size reached":"");
 					if (++l->lost_events > MAX_MISSED) {
 						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Killing listener because of too many lost events. Lost [%d] Queue size[%u/%u]\n", l->lost_events, qsize, MAX_QUEUE_LEN);
-						kill_listener(l, "killed listener because of lost events\n");
+						drop_listener(l);
 					}
 					switch_event_destroy(&clone);
 				}
