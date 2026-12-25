@@ -117,6 +117,14 @@ struct pvt_s {
 
 	t38_mode_t t38_mode;
 
+	/* The highest T.38 version to offer, and to accept, from fax_t38_version */
+	int t38_version_offer;
+	int t38_version_accept;
+	/* Offer V.34 half-duplex (fax_enable_v34), and the V.8 options for it */
+	int enable_v34;
+	int v8_cm_on_ans;
+	int v8_ci_on_dis;
+
 	struct pvt_s *next;
 };
 
@@ -306,6 +314,38 @@ void mod_spandsp_log_message(void *user_data, int level, const char *msg)
 	}
 }
 
+/*
+ * A V.34 DCS selects V.27ter 2400bps, so the T.30 statistics give 2400 for a V.34 call.
+ * Report the V.34 primary channel rate instead, and whether V.34 was used.
+ */
+static void v34_report(pvt_t *pvt, switch_channel_t *channel, t30_stats_t *t, switch_event_t *event)
+{
+#if defined(SPANDSP_HAS_V34_RATES)
+	int data_rate = 0;
+	int control_rate = 0;
+	int used = 0;
+
+	if (pvt->fax_state && pvt->t30 == fax_get_t30_state(pvt->fax_state)) {
+		used = fax_get_v34_rates(pvt->fax_state, &data_rate, &control_rate);
+	}
+	if (used) {
+		t->bit_rate = data_rate;
+	}
+	if (channel) {
+		switch_channel_set_variable(channel, "fax_v34_used", used ? "true" : "false");
+		if (used) {
+			switch_channel_set_variable_printf(channel, "fax_v34_control_rate", "%d", control_rate);
+		}
+	}
+	if (event) {
+		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-v34-used", used ? "true" : "false");
+		if (used) {
+			switch_event_add_header(event, SWITCH_STACK_BOTTOM, "fax-v34-control-rate", "%d", control_rate);
+		}
+	}
+#endif
+}
+
 static int phase_b_handler(void *user_data, int result)
 {
 	t30_stats_t t30_stats;
@@ -329,6 +369,7 @@ static int phase_b_handler(void *user_data, int result)
 	switch_assert(channel);
 
 	t30_get_transfer_statistics(pvt->t30, &t30_stats);
+	v34_report(pvt, channel, &t30_stats, NULL);
 
 	local_ident = switch_str_nil(t30_get_tx_ident(pvt->t30));
 	far_ident = switch_str_nil(t30_get_rx_ident(pvt->t30));
@@ -388,6 +429,7 @@ static int phase_b_handler(void *user_data, int result)
 
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "uuid", switch_core_session_get_uuid(session));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-transfer-rate", fax_transfer_rate);
+		v34_report(pvt, NULL, &t30_stats, event);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-ecm-used", (t30_stats.error_correcting_mode) ? "on" : "off");
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-t38-status", get_t38_status(pvt->t38_mode));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-local-station-id", local_ident);
@@ -433,6 +475,7 @@ static int phase_d_handler(void *user_data, int msg)
 	switch_assert(channel);
 
 	t30_get_transfer_statistics(pvt->t30, &t30_stats);
+	v34_report(pvt, channel, &t30_stats, NULL);
 
 	/* Set Channel Variable */
 
@@ -574,6 +617,7 @@ static void phase_e_handler(void *user_data, int result)
 	switch_assert(channel);
 
 	t30_get_transfer_statistics(pvt->t30, &t);
+	v34_report(pvt, channel, &t, NULL);
 	local_ident = switch_str_nil(t30_get_tx_ident(pvt->t30));
 	far_ident = switch_str_nil(t30_get_rx_ident(pvt->t30));
 
@@ -685,6 +729,7 @@ static void phase_e_handler(void *user_data, int result)
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-image-size", fax_image_size);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-bad-rows", fax_bad_rows);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-transfer-rate", fax_transfer_rate);
+		v34_report(pvt, NULL, &t, event);
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-ecm-used", (t.error_correcting_mode) ? "on" : "off");
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-t38-status", get_t38_status(pvt->t38_mode));
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-local-station-id", local_ident);
@@ -770,6 +815,21 @@ static int t38_tx_packet_handler(t38_core_state_t *s, void *user_data, const uin
 	return r < 0 ? r : 0;
 }
 
+/* The T.38 version agreed in the SDP, never more than this channel accepts */
+static int agreed_t38_version(pvt_t *pvt)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(pvt->session);
+	switch_t38_options_t *t38_options = switch_channel_get_private(channel, "t38_options");
+	int version = (t38_options) ? t38_options->T38FaxVersion : 0;
+
+	if (version < 0) {
+		version = 0;
+	} else if (version > pvt->t38_version_accept) {
+		version = pvt->t38_version_accept;
+	}
+	return version;
+}
+
 static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 {
 	switch_core_session_t *session;
@@ -817,6 +877,14 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		}
 
 		fax_set_transmit_on_idle(fax, TRUE);
+#if defined(SPANDSP_HAS_V8_CM_ON_ANS)
+		/* V.34 first: as the caller, send CM after a plain answer tone too */
+		fax_set_v8_cm_on_answer_tone(fax, pvt->v8_cm_on_ans ? true : false);
+#endif
+#if defined(SPANDSP_HAS_V8_CI_ON_DIS)
+		/* As the caller, send CI to start V.8 when DIS offers V.8 (T.30 6.1.4) */
+		fax_set_v8_ci_on_dis(fax, pvt->v8_ci_on_dis ? true : false);
+#endif
 
 		{
 			mod_spandsp_log_data_t *log_data = switch_core_session_alloc(pvt->session, sizeof(*log_data));
@@ -862,6 +930,11 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 			}
 
 			pvt->t38_core = t38_terminal_get_t38_core_state(pvt->t38_state);
+			/* Run the agreed T.38 version. configure_t38() sets it only where we requested
+			   T.38. Where the far end did, we stayed at version 0 while it ran the version
+			   we answered with, and the two ends decoded each other's HDLC field types
+			   differently. */
+			t38_set_t38_version(pvt->t38_core, agreed_t38_version(pvt));
 
 			if (udptl_init(pvt->udptl_state, UDPTL_ERROR_CORRECTION_REDUNDANCY, fec_span, fec_entries,
 					(udptl_rx_packet_handler_t *) t38_core_rx_ifp_packet, (void *) pvt->t38_core) == NULL) {
@@ -921,7 +994,7 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		if (switch_true(switch_channel_get_variable(channel, "fax_v17_disabled"))) {
 			t38_gateway_set_supported_modems(pvt->t38_gateway_state, T30_SUPPORT_V29 | T30_SUPPORT_V27TER);
 		} else {
-			t38_gateway_set_supported_modems(pvt->t38_gateway_state, T30_SUPPORT_V17 | T30_SUPPORT_V29 | T30_SUPPORT_V27TER);
+			t38_gateway_set_supported_modems(pvt->t38_gateway_state, T30_SUPPORT_V17 | T30_SUPPORT_V29 | T30_SUPPORT_V27TER | (pvt->enable_v34 ? T30_SUPPORT_V34HDX : 0));
 		}
 
 		t38_gateway_set_tep_mode(pvt->t38_gateway_state, pvt->enable_tep);
@@ -943,7 +1016,7 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 			span_log_set_level(t38_core_get_logging_state(pvt->t38_core), SPAN_LOG_SHOW_SEVERITY | SPAN_LOG_SHOW_PROTOCOL | SPAN_LOG_FLOW);
 		}
 
-		t38_set_t38_version(pvt->t38_core, 0);
+		t38_set_t38_version(pvt->t38_core, agreed_t38_version(pvt));
 
 		return SWITCH_STATUS_SUCCESS;
 	default:
@@ -1008,7 +1081,7 @@ static switch_status_t spanfax_init(pvt_t *pvt, transport_mode_t trans_mode)
 		t30_set_supported_modems(t30, T30_SUPPORT_V29 | T30_SUPPORT_V27TER);
 		switch_channel_set_variable(channel, "fax_v17_disabled", "1");
 	} else {
-		t30_set_supported_modems(t30, T30_SUPPORT_V29 | T30_SUPPORT_V27TER | T30_SUPPORT_V17);
+		t30_set_supported_modems(t30, T30_SUPPORT_V29 | T30_SUPPORT_V27TER | T30_SUPPORT_V17 | (pvt->enable_v34 ? T30_SUPPORT_V34HDX : 0));
 		switch_channel_set_variable(channel, "fax_v17_disabled", "0");
 	}
 
@@ -1186,10 +1259,14 @@ static t38_mode_t negotiate_t38(pvt_t *pvt)
 
 		/* Time to practice our negotiating skills, by editing the t38_options */
 
-		if (t38_options->T38FaxVersion > 3) {
-			t38_options->T38FaxVersion = 3;
+		if (t38_options->T38FaxVersion > pvt->t38_version_accept) {
+			t38_options->T38FaxVersion = pvt->t38_version_accept;
 		}
 		t38_options->T38MaxBitRate = (pvt->disable_v17)  ?  9600  :  14400;
+		if (pvt->enable_v34 && !pvt->disable_v17 && t38_options->T38FaxVersion >= 3) {
+			/* V.34 over T.38 needs version 3 */
+			t38_options->T38MaxBitRate = 33600;
+		}
 
 		/* cisco gets mad when we set this to one in a response where they set it to 0, are we allowed to hardcode this to 1 on responses?  */
 		/*
@@ -1276,7 +1353,11 @@ static t38_mode_t request_t38(pvt_t *pvt)
 		if (!(t38_options = switch_channel_get_private(channel, "_preconfigured_t38_options"))) {
 			t38_options = switch_core_session_alloc(session, sizeof(*t38_options));
 			t38_options->T38MaxBitRate = (pvt->disable_v17) ? 9600 : 14400;
-			t38_options->T38FaxVersion = 0;
+			t38_options->T38FaxVersion = pvt->t38_version_offer;
+			if (pvt->enable_v34 && !pvt->disable_v17 && pvt->t38_version_offer >= 3) {
+				/* V.34 over T.38 needs version 3 */
+				t38_options->T38MaxBitRate = 33600;
+			}
 			t38_options->T38FaxFillBitRemoval = 1;
 			t38_options->T38FaxTranscodingMMR = 0;
 			t38_options->T38FaxTranscodingJBIG = 0;
@@ -1409,6 +1490,28 @@ static pvt_t *pvt_init(switch_core_session_t *session, mod_spandsp_fax_applicati
 			switch_channel_set_variable(channel, "fax_trace_file", trace_filename);
 		}
 	}
+
+	/* fax_t38_version sets the highest T.38 version to offer and to accept. Without it, offer
+	   version 0 and accept up to version 3, as before. */
+	pvt->t38_version_offer = 0;
+	pvt->t38_version_accept = 3;
+	if ((tmp = switch_channel_get_variable(channel, "fax_t38_version"))) {
+		int version = atoi(tmp);
+
+		if (version < 0) {
+			version = 0;
+		} else if (version > 3) {
+			version = 3;
+		}
+		pvt->t38_version_offer = version;
+		pvt->t38_version_accept = version;
+	}
+#if defined(SPANDSP_HAS_V34_RATES)
+	/* Only with a spandsp whose V.34 is complete. Older ones have T30_SUPPORT_V34HDX too. */
+	pvt->enable_v34 = switch_true(switch_channel_get_variable(channel, "fax_enable_v34"));
+#endif
+	pvt->v8_cm_on_ans = switch_true(switch_channel_get_variable(channel, "fax_v8_cm_on_ans"));
+	pvt->v8_ci_on_dis = switch_true(switch_channel_get_variable(channel, "fax_v8_ci_on_dis"));
 
 	if ((tmp = switch_channel_get_variable(channel, "fax_force_caller"))) {
 		if (switch_true(tmp)) {
