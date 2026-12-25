@@ -805,6 +805,7 @@ struct conference_member {
 	uint8_t *last_frame;
 	uint32_t frame_size;
 	uint8_t *mux_frame;
+	uint8_t *write_frame_data;
 	uint32_t read;
 	uint32_t vol_period;
 	int32_t energy_level;
