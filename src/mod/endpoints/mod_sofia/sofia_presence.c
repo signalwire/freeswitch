@@ -293,32 +293,25 @@ switch_status_t sofia_presence_chat_send(switch_event_t *message_event)
 			break;
 		}
 
-		/* strip angle brackets from registered contact URI: sofia_glue_get_destination preserves
-		 * the raw DB format with angle brackets. dst->route_uri is also passed to NUTAG_PROXY
-		 * (line 356) and must be cleaned in-place. The voice call path uses sofia_overcome_sip_uri_weakness. */
-		if (dst->route_uri) {
-			char *tmp = strdup(dst->route_uri);
-			char *clean = sofia_glue_get_url_from_contact(tmp, 1);
-			free(tmp);
-			if (clean) {
-				free(dst->route_uri);
-				dst->route_uri = clean;
-			}
+		/* As for a NOTIFY (sofia_glue_send_notify): the Request-URI is the registered contact, which
+		   may be a GRUU, the To is the address of record of the user, and a route URI from the
+		   registration (Path, or the NAT'd address) is the outbound proxy, without angle brackets. */
+		if (to_uri) {
+			dup_dest = strdup(dst->contact);
+		} else {
+			dup_dest = switch_mprintf("%s:%s@%s", (dst->contact && !strncasecmp(dst->contact, "sips:", 5)) ? "sips" : "sip", user, host);
 		}
-		{
-			/* [Iter 6] dup_dest = To header: use the user's AOR (user@host from event).
-			 * dst->contact contains GRUU params (gr=, CtRt=) which NUA moves to To header
-			 * params. CtRt...=udp:host has a colon — invalid in SIP gen-value (RFC 3261).
-			 * belle-sip (Linphone) fails to parse the To header entirely:
-			 *   "ERROR Missing mandatory header [To] for message [MESSAGE]"
-			 * → device sends 400 Bad Request. Using clean AOR avoids this. */
-			const char *aor_scheme = (dst->contact && !strncasecmp(dst->contact, "sips:", 5)) ? "sips" : "sip";
-			dup_dest = switch_mprintf("%s:%s@%s", aor_scheme, user, host);
+
+		if (dst->route_uri) {
+			char *stripped = sofia_glue_strip_uri(dst->route_uri);
+
+			free(dst->route_uri);
+			dst->route_uri = stripped;
 		}
 
 		switch_assert(dup_dest);
 
-		remote_host = strdup(dup_dest);
+		remote_host = strdup(dst->route_uri ? dst->route_uri : dst->to);
 		if (!zstr(remote_host)) {
 			switch_split_user_domain(remote_host, NULL, &remote_ip);
 		}
@@ -349,9 +342,6 @@ switch_status_t sofia_presence_chat_send(switch_event_t *message_event)
 			route_uri = switch_mprintf("sip:%s@%s:%s", user, network_ip, network_port);
 		}
 
-		/* [Iter 5] Populate NUTAG_URL with the full GRUU (bare URI, no angle brackets).
-		 * NUTAG_URL sets the SIP request-URI in the request line — must be bare URI per RFC 3261.
-		 * Iter 4 used switch_mprintf("<%s>") which caused Flexisip 400 Bad Request. */
 		if (dst->contact) {
 			switch_safe_free(contact);
 			contact = strdup(dst->contact);
