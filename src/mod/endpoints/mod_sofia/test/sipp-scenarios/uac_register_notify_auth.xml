@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<scenario name="UAC registers through NAT, then challenges the check-sync NOTIFY sent to it">
+
+  <send retrans="500">
+    <![CDATA[
+
+      REGISTER sip:[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag00[call_number]
+      To: <sip:[service]@[remote_ip]>
+      Call-ID: [call_id]
+      CSeq: 1 REGISTER
+      Contact: <sip:[service]@[local_ip]:[local_port]>
+      Max-Forwards: 70
+      Expires: 120
+      User-Agent: SIPp check-sync
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv response="401" auth="true">
+  </recv>
+
+  <send retrans="500">
+    <![CDATA[
+
+      REGISTER sip:[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+      From: <sip:[service]@[remote_ip]>;tag=[pid]SIPpTag00[call_number]
+      To: <sip:[service]@[remote_ip]>
+      Call-ID: [call_id]
+      CSeq: 2 REGISTER
+      Contact: <sip:[service]@[local_ip]:[local_port]>
+      [authentication]
+      Max-Forwards: 70
+      Expires: 120
+      User-Agent: SIPp check-sync
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv response="200">
+  </recv>
+
+  <!-- The check-sync NOTIFY. Its To must keep the registered user and domain, not the
+       external SIP IP of the profile, so the reverse auth lookup can find credentials. -->
+  <recv request="NOTIFY" timeout="10000">
+    <action>
+      <ereg regexp="192\.0\.2\.1" search_in="hdr" header="To:" assign_to="ext_ip_in_to"/>
+    </action>
+  </recv>
+
+  <nop next="bad_to" test="ext_ip_in_to">
+  </nop>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 401 Unauthorized
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      WWW-Authenticate: Digest realm="[remote_ip]", nonce="4e6f746966795465737430", algorithm=MD5, qop="auth"
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <!-- FreeSWITCH must answer the challenge with the reverse auth credentials -->
+  <recv request="NOTIFY" timeout="10000">
+    <action>
+      <ereg regexp="Digest .*username=\"1002\"" search_in="hdr" header="Authorization:" check_it="true" assign_to="auth"/>
+    </action>
+  </recv>
+
+  <send next="done">
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <label id="bad_to"/>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 400 Bad To
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <!-- Nothing more is sent to us, so this times out and fails the call -->
+  <recv request="NOTIFY" timeout="1000">
+  </recv>
+
+  <label id="done"/>
+
+  <Reference variables="auth"/>
+
+</scenario>
