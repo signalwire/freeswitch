@@ -293,17 +293,25 @@ switch_status_t sofia_presence_chat_send(switch_event_t *message_event)
 			break;
 		}
 
-		/* sofia_glue is running sofia_overcome_sip_uri_weakness we do not, not sure if it matters */
+		/* As for a NOTIFY (sofia_glue_send_notify): the Request-URI is the registered contact, which
+		   may be a GRUU, the To is the address of record of the user, and a route URI from the
+		   registration (Path, or the NAT'd address) is the outbound proxy, without angle brackets. */
+		if (to_uri) {
+			dup_dest = strdup(dst->contact);
+		} else {
+			dup_dest = switch_mprintf("%s:%s@%s", (dst->contact && !strncasecmp(dst->contact, "sips:", 5)) ? "sips" : "sip", user, host);
+		}
 
 		if (dst->route_uri) {
-			dup_dest = strdup(dst->route_uri);
-		} else  {
-			dup_dest = strdup(dst->to);
+			char *stripped = sofia_glue_strip_uri(dst->route_uri);
+
+			free(dst->route_uri);
+			dst->route_uri = stripped;
 		}
 
 		switch_assert(dup_dest);
 
-		remote_host = strdup(dup_dest);
+		remote_host = strdup(dst->route_uri ? dst->route_uri : dst->to);
 		if (!zstr(remote_host)) {
 			switch_split_user_domain(remote_host, NULL, &remote_ip);
 		}
@@ -332,6 +340,11 @@ switch_status_t sofia_presence_chat_send(switch_event_t *message_event)
 
 		if (zstr(dst->route_uri) && !zstr(user) && !zstr(network_ip) && (zstr(host) || strcmp(network_ip, host))) {
 			route_uri = switch_mprintf("sip:%s@%s:%s", user, network_ip, network_port);
+		}
+
+		if (dst->contact) {
+			switch_safe_free(contact);
+			contact = strdup(dst->contact);
 		}
 
 		msg_nh = nua_handle(profile->nua, NULL,

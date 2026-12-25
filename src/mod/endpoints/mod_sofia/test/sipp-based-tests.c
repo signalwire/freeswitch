@@ -699,6 +699,48 @@ skiptest:
 		}
 		FST_TEST_END()
 
+		FST_TEST_BEGIN(message_to_gruu_through_path)
+		{
+			const char *local_ip_v4 = switch_core_get_variable("local_ip_v4");
+			switch_stream_handle_t stream = { 0 };
+			char *cmd;
+			char *arg;
+			int registered = 0;
+			int i;
+
+			/* sipp registers 1003 with a GRUU contact through a proxy, a Path to itself, and stays up. The
+			   MESSAGE sent to 1003 arrives out of that call, and sipp answers it with 200 only if its
+			   Request-URI is the GRUU and its To is the address of record, else with 400. The chat API
+			   waits for that answer. */
+			cmd = switch_core_sprintf(fst_pool, "sipp %s:5060 -nr -p 6093 -m 1 -s 1003 -au 1003 -ap 1234 -recv_timeout 10000 -timeout 30s "
+									  "-sf sipp-scenarios/uac_register_gruu.xml -oocsf sipp-scenarios/ooc_message_to_gruu.xml > /dev/null 2>&1",
+									  local_ip_v4);
+			printf("%s\n", cmd);
+			switch_system(cmd, SWITCH_FALSE);
+
+			arg = switch_core_sprintf(fst_pool, "internal/1003@%s", local_ip_v4);
+			for (i = 0; i < 50 && !registered; i++) {
+				switch_sleep(100 * 1000);
+				SWITCH_STANDARD_STREAM(stream);
+				switch_api_execute("sofia_contact", arg, NULL, &stream);
+				registered = (stream.data && strncmp((char *) stream.data, "error/", 6) != 0);
+				switch_safe_free(stream.data);
+			}
+			fst_xcheck(registered, "sipp must register 1003 on the profile internal");
+
+			if (registered) {
+				arg = switch_core_sprintf(fst_pool, "sip|1000@%s|internal/1003@%s|hello", local_ip_v4, local_ip_v4);
+				SWITCH_STANDARD_STREAM(stream);
+				switch_api_execute("chat", arg, NULL, &stream);
+				fst_xcheck(stream.data && !strcmp((char *) stream.data, "Sent"),
+						   "the MESSAGE must be sent to the GRUU, through the Path, with the address of record in To");
+				switch_safe_free(stream.data);
+			}
+
+			kill_sipp();
+		}
+		FST_TEST_END()
+
 	}
 	FST_MODULE_END()
 }

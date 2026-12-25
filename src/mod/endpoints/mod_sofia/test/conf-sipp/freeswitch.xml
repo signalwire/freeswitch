@@ -620,6 +620,12 @@
 				<variable name="callgroup" value="techsupport"/>
 			</variables>
 		</user>
+		<user id="1003">
+			<!-- Registers a GRUU contact through a proxy, and is sent a MESSAGE -->
+			<params>
+				<param name="password" value="1234"/>
+			</params>
+		</user>
 	</users>
 	</domain>
 
