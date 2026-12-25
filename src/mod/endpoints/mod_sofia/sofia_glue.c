@@ -3104,6 +3104,7 @@ switch_status_t sofia_glue_send_notify(sofia_profile_t *profile, const char *use
 	char *contact_str, *contact, *user_via = NULL;
 	char *route_uri = NULL, *p;
 	char *ptr;
+	char *to_id = NULL;
 
 	contact = sofia_glue_get_url_from_contact((char *) o_contact, 1);
 
@@ -3166,7 +3167,11 @@ switch_status_t sofia_glue_send_notify(sofia_profile_t *profile, const char *use
 		route_uri = sofia_glue_strip_uri(dst->route_uri);
 	}
 
-	nh = nua_handle(profile->nua, NULL, NUTAG_URL(contact), SIPTAG_FROM_STR(id), SIPTAG_TO_STR(id), SIPTAG_CONTACT_STR(contact_str), TAG_END());
+	/* To keeps the registered user@domain, which reverse auth looks up on a 401/407 */
+	to_id = switch_mprintf("sip:%s@%s", user, host);
+	switch_assert(to_id);
+
+	nh = nua_handle(profile->nua, NULL, NUTAG_URL(contact), SIPTAG_FROM_STR(id), SIPTAG_TO_STR(to_id), SIPTAG_CONTACT_STR(contact_str), TAG_END());
 	nua_handle_bind(nh, &mod_sofia_globals.destroy_private);
 
 	nua_notify(nh,
@@ -3181,6 +3186,7 @@ switch_status_t sofia_glue_send_notify(sofia_profile_t *profile, const char *use
 	switch_safe_free(contact);
 	switch_safe_free(route_uri);
 	switch_safe_free(id);
+	switch_safe_free(to_id);
 	sofia_glue_free_destination(dst);
 	switch_safe_free(user_via);
 
