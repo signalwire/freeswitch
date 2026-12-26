@@ -1462,7 +1462,7 @@ error:
 	return SWITCH_STATUS_FALSE;
 }
 
-static void av_unused fill_avframe(AVFrame *pict, switch_image_t *img)
+av_unused static void fill_avframe(AVFrame *pict, switch_image_t *img)
 {
 	switch_I420_copy2(img->planes, img->stride,
 					  pict->data, pict->linesize,
