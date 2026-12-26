@@ -14,6 +14,10 @@
 	<!-- Keep FEC Enabled -->
         <param name="keep-fec-enabled" value="1"/>
 	<!--<param name="use-jb-lookahead" value="true"/> -->
+	<!-- DRED (Deep Redundancy), libopus 1.5 or later built with DRED. dred-duration is the msec of redundancy the encoder adds to each packet, 0-1040, default 0. Only useful if the far end decodes DRED. -->
+	<!--<param name="dred-duration" value="200"/>-->
+	<!-- Recover lost frames from DRED in later packets held in the jitter buffer. Needs use-jb-lookahead. -->
+	<!--<param name="dred-decode" value="true"/>-->
         <!--
            maxaveragebitrate: the maximum average codec bitrate (values: 6000 to 510000 in bps) 0 is not considered
            maxplaybackrate: the maximum codec internal frequency (values: 8000, 12000, 16000, 24000, 48000 in Hz) 0 is not considered
