@@ -144,6 +144,9 @@ struct opus_context {
 	enc_stats_t encoder_stats;
 	codec_control_state_t control_state;
 	switch_bool_t recreate_decoder;
+	int16_t *pack_buf; /* adjust-ptime: audio kept to be encoded as one 40 or 60 ms packet */
+	uint32_t pack_frames; /* 20 ms frames wanted per packet */
+	uint32_t packed_frames; /* frames in pack_buf */
 };
 
 struct {
@@ -159,6 +162,7 @@ struct {
 	switch_bool_t keep_fec;
 	switch_bool_t fec_decode;
 	switch_bool_t adjust_bitrate;
+	int adjust_ptime;
 	int debuginfo;
 	switch_bool_t use_jb_lookahead;
 	switch_mutex_t *mutex;
@@ -679,6 +683,9 @@ static switch_status_t switch_opus_init(switch_codec_t *codec, switch_codec_flag
 
 		if (opus_prefs.adjust_bitrate) {
 			switch_set_flag(codec, SWITCH_CODEC_FLAG_HAS_ADJ_BITRATE);
+			if (opus_prefs.adjust_ptime && codec->implementation->microseconds_per_packet == 20000) {
+				context->pack_buf = switch_core_alloc(codec->memory_pool, context->enc_frame_size * codec->implementation->number_of_channels * sizeof(int16_t) * 3);
+			}
 		}
 	}
 
@@ -775,12 +782,30 @@ static switch_status_t switch_opus_encode(switch_codec_t *codec,
 	struct opus_context *context = codec->private_info;
 	int bytes = 0;
 	int len = (int) *encoded_data_len;
+	uint32_t frames = 1;
 
 	if (!context) {
 		return SWITCH_STATUS_FALSE;
 	}
 
-	bytes = opus_encode(context->encoder_object, (void *) decoded_data, context->enc_frame_size, (unsigned char *) encoded_data, len);
+	if (context->pack_buf && (context->pack_frames > 1 || context->packed_frames)) {
+		uint32_t frame_bytes = context->enc_frame_size * codec->implementation->number_of_channels * sizeof(int16_t);
+
+		memcpy((char *) context->pack_buf + context->packed_frames * frame_bytes, decoded_data, frame_bytes);
+		if (++context->packed_frames < context->pack_frames) {
+			/* nothing to send yet: the core skips the write, and the RTP session has to know the next packet is longer */
+			if (codec->session) {
+				switch_rtp_skip_write(switch_core_media_get_rtp_session(codec->session, SWITCH_MEDIA_TYPE_AUDIO));
+			}
+			*encoded_data_len = 0;
+			return SWITCH_STATUS_SUCCESS;
+		}
+		frames = context->packed_frames;
+		context->packed_frames = 0;
+		bytes = opus_encode(context->encoder_object, context->pack_buf, context->enc_frame_size * frames, (unsigned char *) encoded_data, len);
+	} else {
+		bytes = opus_encode(context->encoder_object, (void *) decoded_data, context->enc_frame_size, (unsigned char *) encoded_data, len);
+	}
 
 	if (globals.debug || context->debug > 1) {
 		int samplerate = context->enc_frame_size * 1000 / (codec->implementation->microseconds_per_packet / 1000);
@@ -792,7 +817,7 @@ static switch_status_t switch_opus_encode(switch_codec_t *codec,
 
 		context->encoder_stats.frame_counter++;
 		if (context->enc_frame_size > 0) {
-			context->encoder_stats.encoded_msec += codec->implementation->microseconds_per_packet / 1000;
+			context->encoder_stats.encoded_msec += codec->implementation->microseconds_per_packet / 1000 * frames;
 		}
 		context->encoder_stats.encoded_bytes += (uint32_t)bytes;
 
@@ -1081,6 +1106,12 @@ static switch_status_t opus_load_config(switch_bool_t reload)
 				opus_prefs.fec_decode = switch_true(val);
 			} else if (!strcasecmp(key, "adjust-bitrate")) { /* encoder, this setting will make the encoder adjust its bitrate based on a feedback loop (RTCP). This is not "VBR".*/
 				opus_prefs.adjust_bitrate = switch_true(val);
+			} else if (!strcasecmp(key, "adjust-ptime")) { /* encoder, needs adjust-bitrate: send 40 or 60 ms packets while the link is slow (20 ms ptime only) */
+				opus_prefs.adjust_ptime = atoi(val);
+				if (opus_prefs.adjust_ptime != 0 && opus_prefs.adjust_ptime != 40 && opus_prefs.adjust_ptime != 60) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid adjust-ptime %d, must be 40 or 60, ignoring\n", opus_prefs.adjust_ptime);
+					opus_prefs.adjust_ptime = 0;
+				}
 			} else if (!strcasecmp(key, "maxaveragebitrate")) {
 				opus_prefs.maxaveragebitrate = atoi(val);
 				if (opus_prefs.maxaveragebitrate < SWITCH_OPUS_MIN_BITRATE || opus_prefs.maxaveragebitrate > SWITCH_OPUS_MAX_BITRATE) {
@@ -1308,6 +1339,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					"[...]Opus scales from about 6 to 512 kb/s, in increments of 0.4 kb/s (one byte with 20 ms frames).
 					Opus can have more than 1200 possible bitrates[...]" */
 					int br_step = context->control_state.increase_step?context->control_state.increase_step:400;
+					context->pack_frames = 1;
 					opus_encoder_ctl(context->encoder_object, OPUS_GET_BITRATE(&current_bitrate));
 					if (opus_prefs.maxaveragebitrate > current_bitrate) {
 						opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(current_bitrate+br_step));
@@ -1334,6 +1366,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					}
 				} else if (!strcasecmp(cmd, "default")) {
 					/*restore default bitrate */
+					context->pack_frames = 1;
 					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(opus_prefs.maxaveragebitrate));
 					if (context->control_state.keep_fec) {
 						opus_prefs.keep_fec = 1; /* enable back FEC, we have enough network bandwidth now */
@@ -1343,6 +1376,9 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					}
 				} else {
 					/* set Opus minimum bitrate */
+					if (context->pack_buf) {
+						context->pack_frames = opus_prefs.adjust_ptime / 20;
+					}
 					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(SWITCH_OPUS_MIN_BITRATE));
 					if (context->control_state.keep_fec) {
 						opus_prefs.keep_fec = 0; /* do not enforce FEC anymore, we're low on network bandwidth */
