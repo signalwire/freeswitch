@@ -306,7 +306,7 @@ static char *const get_error_text(const int error, char *error_buffer, switch_si
 	return error_buffer;
 }
 
-static void av_unused fill_avframe(AVFrame *pict, switch_image_t *img)
+av_unused static void fill_avframe(AVFrame *pict, switch_image_t *img)
 {
 	int i;
 	uint8_t *y = img->planes[0];
@@ -325,7 +325,7 @@ static void av_unused fill_avframe(AVFrame *pict, switch_image_t *img)
 	}
 }
 
-static void av_unused avframe2img(AVFrame *pict, switch_image_t *img)
+av_unused static void avframe2img(AVFrame *pict, switch_image_t *img)
 {
 	int i, j;
 
@@ -385,7 +385,7 @@ static void av_unused avframe2img(AVFrame *pict, switch_image_t *img)
 	}
 }
 
-static void av_unused avframe2fd(AVFrame *pict, int fd)
+av_unused static void avframe2fd(AVFrame *pict, int fd)
 {
 	int i;
 	uint8_t *y = pict->data[0];
