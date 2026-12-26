@@ -159,6 +159,9 @@ struct {
 	switch_bool_t keep_fec;
 	switch_bool_t fec_decode;
 	switch_bool_t adjust_bitrate;
+	int adjust_bitrate_min;
+	int signal;
+	int max_bandwidth;
 	int debuginfo;
 	switch_bool_t use_jb_lookahead;
 	switch_mutex_t *mutex;
@@ -640,6 +643,22 @@ static switch_status_t switch_opus_init(switch_codec_t *codec, switch_codec_flag
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus encoder: set audio bandwidth to [%s] based on maxplaybackrate value found in SDP or local config [%dHz]\n",audiobandwidth_str,opus_codec_settings.maxplaybackrate);
 		}
 
+		if (opus_prefs.max_bandwidth) {
+			opus_int32 cur_max = OPUS_BANDWIDTH_FULLBAND;
+
+			opus_encoder_ctl(context->encoder_object, OPUS_GET_MAX_BANDWIDTH(&cur_max));
+			if (opus_prefs.max_bandwidth < cur_max) {
+				/* a bandwidth fixed from maxplaybackrate would override the max */
+				opus_encoder_ctl(context->encoder_object, OPUS_SET_BANDWIDTH(OPUS_AUTO));
+				opus_encoder_ctl(context->encoder_object, OPUS_SET_MAX_BANDWIDTH(opus_prefs.max_bandwidth));
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus encoder: audio bandwidth limited by max-bandwidth\n");
+			}
+		}
+
+		if (opus_prefs.signal) {
+			opus_encoder_ctl(context->encoder_object, OPUS_SET_SIGNAL(opus_prefs.signal));
+		}
+
 		if (use_vbr) {
 			/* VBR is default*/
 			opus_encoder_ctl(context->encoder_object, OPUS_SET_VBR(use_vbr));
@@ -1055,6 +1074,7 @@ static switch_status_t opus_load_config(switch_bool_t reload)
 	opus_prefs.plpct = 20;
 	opus_prefs.use_vbr = 0;
 	opus_prefs.fec_decode = 1;
+	opus_prefs.adjust_bitrate_min = SWITCH_OPUS_MIN_BITRATE;
 
 	if ((settings = switch_xml_child(cfg, "settings"))) {
 		for (param = switch_xml_child(settings, "param"); param; param = param->next) {
@@ -1081,6 +1101,32 @@ static switch_status_t opus_load_config(switch_bool_t reload)
 				opus_prefs.fec_decode = switch_true(val);
 			} else if (!strcasecmp(key, "adjust-bitrate")) { /* encoder, this setting will make the encoder adjust its bitrate based on a feedback loop (RTCP). This is not "VBR".*/
 				opus_prefs.adjust_bitrate = switch_true(val);
+			} else if (!strcasecmp(key, "adjust-bitrate-min")) { /* encoder, lowest bitrate adjust-bitrate goes down to, default 6000 */
+				opus_prefs.adjust_bitrate_min = atoi(val);
+				if (opus_prefs.adjust_bitrate_min < SWITCH_OPUS_MIN_BITRATE || opus_prefs.adjust_bitrate_min > SWITCH_OPUS_MAX_BITRATE) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid adjust-bitrate-min %d, using %d\n", opus_prefs.adjust_bitrate_min, SWITCH_OPUS_MIN_BITRATE);
+					opus_prefs.adjust_bitrate_min = SWITCH_OPUS_MIN_BITRATE;
+				}
+			} else if (!strcasecmp(key, "signal")) { /* encoder: voice, music or auto. voice biases the encoder towards the SILK and hybrid modes, the only ones with FEC */
+				if (!strcasecmp(val, "voice")) {
+					opus_prefs.signal = OPUS_SIGNAL_VOICE;
+				} else if (!strcasecmp(val, "music")) {
+					opus_prefs.signal = OPUS_SIGNAL_MUSIC;
+				} else if (strcasecmp(val, "auto")) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid signal %s, must be voice, music or auto, ignoring\n", val);
+				}
+			} else if (!strcasecmp(key, "max-bandwidth")) { /* encoder only, not advertised in the SDP: narrowband, mediumband, wideband, superwideband or fullband */
+				if (!strcasecmp(val, "narrowband")) {
+					opus_prefs.max_bandwidth = OPUS_BANDWIDTH_NARROWBAND;
+				} else if (!strcasecmp(val, "mediumband")) {
+					opus_prefs.max_bandwidth = OPUS_BANDWIDTH_MEDIUMBAND;
+				} else if (!strcasecmp(val, "wideband")) {
+					opus_prefs.max_bandwidth = OPUS_BANDWIDTH_WIDEBAND;
+				} else if (!strcasecmp(val, "superwideband")) {
+					opus_prefs.max_bandwidth = OPUS_BANDWIDTH_SUPERWIDEBAND;
+				} else if (strcasecmp(val, "fullband")) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid max-bandwidth %s, ignoring\n", val);
+				}
 			} else if (!strcasecmp(key, "maxaveragebitrate")) {
 				opus_prefs.maxaveragebitrate = atoi(val);
 				if (opus_prefs.maxaveragebitrate < SWITCH_OPUS_MIN_BITRATE || opus_prefs.maxaveragebitrate > SWITCH_OPUS_MAX_BITRATE) {
@@ -1100,6 +1146,11 @@ static switch_status_t opus_load_config(switch_bool_t reload)
 				opus_prefs.mono = switch_true(val);
 			}
 		}
+	}
+
+	if (opus_prefs.maxaveragebitrate && opus_prefs.adjust_bitrate_min > opus_prefs.maxaveragebitrate) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "adjust-bitrate-min is above maxaveragebitrate, using %d\n", SWITCH_OPUS_MIN_BITRATE);
+		opus_prefs.adjust_bitrate_min = SWITCH_OPUS_MIN_BITRATE;
 	}
 
 	switch_xml_free(xml);
@@ -1276,7 +1327,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 				/* step's value should depend on packet loss too, to decrease more abrubtly
 				 * at high packet loss. */
 				int base_step = 400; /*bps*/
-				int range = context->codec_settings.maxaveragebitrate - SWITCH_OPUS_MIN_BITRATE;
+				int range = context->codec_settings.maxaveragebitrate - opus_prefs.adjust_bitrate_min;
 				float steps = (float)((float)(range / 100) / base_step);
 				int br_step = (int)(round(steps) * base_step) * plpct;
 				if (globals.debug || context->debug) {
@@ -1321,15 +1372,20 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 				} else if (!strcasecmp(cmd, "decrease")) {
 					int br_step = context->control_state.decrease_step?context->control_state.decrease_step:400;
 					opus_encoder_ctl(context->encoder_object, OPUS_GET_BITRATE(&current_bitrate));
-					if (current_bitrate > SWITCH_OPUS_MIN_BITRATE) {
+					if (current_bitrate > opus_prefs.adjust_bitrate_min) {
+						opus_int32 new_bitrate = current_bitrate - br_step;
+
+						if (new_bitrate < opus_prefs.adjust_bitrate_min) {
+							new_bitrate = opus_prefs.adjust_bitrate_min;
+						}
 						if (context->control_state.keep_fec) {
 							/* no point to try to keep FEC enabled anymore,
 							 * we're low on network bandwidth (that's why we ended up here) */
 							opus_prefs.keep_fec = 0;
 						}
-						opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(current_bitrate-br_step));
+						opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(new_bitrate));
 						if (globals.debug || context->debug) {
-							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (decrease)\n", current_bitrate-br_step);
+							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (decrease)\n", new_bitrate);
 						}
 					}
 				} else if (!strcasecmp(cmd, "default")) {
@@ -1343,12 +1399,12 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					}
 				} else {
 					/* set Opus minimum bitrate */
-					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(SWITCH_OPUS_MIN_BITRATE));
+					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(opus_prefs.adjust_bitrate_min));
 					if (context->control_state.keep_fec) {
 						opus_prefs.keep_fec = 0; /* do not enforce FEC anymore, we're low on network bandwidth */
 					}
 					if (globals.debug || context->debug) {
-						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (minimum)\n", SWITCH_OPUS_MIN_BITRATE);
+						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (minimum)\n", opus_prefs.adjust_bitrate_min);
 					}
 				}
 			}
