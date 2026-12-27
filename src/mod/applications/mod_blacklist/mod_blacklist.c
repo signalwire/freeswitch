@@ -41,14 +41,12 @@ SWITCH_MODULE_DEFINITION(mod_blacklist, mod_blacklist_load, mod_blacklist_shutdo
 
 typedef struct {
 	switch_hash_t *list;
-	switch_mutex_t *list_mutex;
 	switch_memory_pool_t *pool;
 } blacklist_t;
 
 static struct {
 	switch_hash_t *files;
 	switch_hash_t *lists;
-	switch_mutex_t *files_mutex;
 	switch_mutex_t *lists_mutex;
 	switch_memory_pool_t *pool;
 } globals;
@@ -64,7 +62,6 @@ blacklist_t *blacklist_create(const char *name)
 	bl->pool = pool;
 
 	switch_core_hash_init(&bl->list);
-	switch_mutex_init(&bl->list_mutex, SWITCH_MUTEX_NESTED, pool);
 
 	return bl;
 }
@@ -92,14 +89,14 @@ static switch_status_t load_list(const char *name, const char *filename)
 
 	if ((f = fopen(filename, "r"))) {
 		char buf[1024] = {0};
-		blacklist_t *bl = blacklist_create(name);	/* Create a hashtable + mutex for that list */
+		blacklist_t *bl = blacklist_create(name);	/* Create a hashtable for that list */
 
 		while (fgets(buf, 1024, f)) {
 			trim(buf);
 			switch_core_hash_insert(bl->list, buf, (void *)SWITCH_TRUE);
 		}
 
-		switch_core_hash_insert(globals.files, name, filename);
+		switch_core_hash_insert_dup_auto_free(globals.files, name, filename);
 		switch_core_hash_insert(globals.lists, name, bl);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Loaded list [%s]\n", name);
 
@@ -194,18 +191,17 @@ SWITCH_STANDARD_API(blacklist_api_function)
 
 		switch_mutex_lock(globals.lists_mutex);
 		bl = switch_core_hash_find(globals.lists, argv[1]);
-		switch_mutex_unlock(globals.lists_mutex);
 
 		if (!bl) {
+			switch_mutex_unlock(globals.lists_mutex);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unknown blacklist [%s]\n", argv[1]);
 			stream->write_function(stream, "false");
 			goto done;
 		}
 
-		switch_mutex_lock(bl->list_mutex);
 		result = (switch_bool_t)(intptr_t)switch_core_hash_find(bl->list, argv[2]);
 		stream->write_function(stream, "%s", result ? "true" : "false");
-		switch_mutex_unlock(bl->list_mutex);
+		switch_mutex_unlock(globals.lists_mutex);
 	} else if (!strcasecmp(argv[0], "add")) {
 		blacklist_t *bl = NULL;
 		if (argc < 2 || zstr(argv[1]) || zstr(argv[2])) {
@@ -215,18 +211,17 @@ SWITCH_STANDARD_API(blacklist_api_function)
 
 		switch_mutex_lock(globals.lists_mutex);
 		bl = switch_core_hash_find(globals.lists, argv[1]);
-		switch_mutex_unlock(globals.lists_mutex);
 
 		if (!bl) {
+			switch_mutex_unlock(globals.lists_mutex);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unknown blacklist [%s]\n", argv[1]);
 			stream->write_function(stream, "-ERR Unknown blacklist\n");
 			goto done;
 		}
 
-		switch_mutex_lock(bl->list_mutex);
 		switch_core_hash_insert(bl->list, argv[2], (void*)SWITCH_TRUE);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Added [%s] to list [%s]\n", argv[2], argv[1]);
-		switch_mutex_unlock(bl->list_mutex);
+		switch_mutex_unlock(globals.lists_mutex);
 		stream->write_function(stream, "+OK\n");
 	} else if (!strcasecmp(argv[0], "del")) {
 		blacklist_t *bl = NULL;
@@ -237,18 +232,17 @@ SWITCH_STANDARD_API(blacklist_api_function)
 
 		switch_mutex_lock(globals.lists_mutex);
 		bl = switch_core_hash_find(globals.lists, argv[1]);
-		switch_mutex_unlock(globals.lists_mutex);
 
 		if (!bl) {
+			switch_mutex_unlock(globals.lists_mutex);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unknown blacklist [%s]\n", argv[1]);
 			stream->write_function(stream, "-ERR Unknown blacklist\n");
 			goto done;
 		}
 
-		switch_mutex_lock(bl->list_mutex);
 		switch_core_hash_delete(bl->list, argv[2]);
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Removed [%s] from list [%s]\n", argv[2], argv[1]);
-		switch_mutex_unlock(bl->list_mutex);
+		switch_mutex_unlock(globals.lists_mutex);
 		stream->write_function(stream, "+OK\n");
 	} else if (!strcasecmp(argv[0], "save"))  {
 		switch_hash_index_t *hi;
@@ -265,13 +259,10 @@ SWITCH_STANDARD_API(blacklist_api_function)
 
 		switch_mutex_lock(globals.lists_mutex);
 		bl = switch_core_hash_find(globals.lists, argv[1]);
-		switch_mutex_unlock(globals.lists_mutex);
-
-		switch_mutex_lock(globals.files_mutex);
 		filename = switch_core_hash_find(globals.files, argv[1]);
-		switch_mutex_unlock(globals.files_mutex);
 
 		if (!bl || !filename) {
+			switch_mutex_unlock(globals.lists_mutex);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Unknown blacklist [%s]\n", argv[1]);
 			stream->write_function(stream, "-ERR Unknown blacklist\n");
 			goto done;
@@ -279,7 +270,6 @@ SWITCH_STANDARD_API(blacklist_api_function)
 
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "Saving %s to %s\n", argv[1], filename);
 
-		switch_mutex_lock(globals.lists_mutex);
 		if (switch_file_open(&fd, filename, SWITCH_FOPEN_WRITE | SWITCH_FOPEN_TRUNCATE | SWITCH_FOPEN_CREATE, SWITCH_FPROT_OS_DEFAULT, globals.pool)
 			== SWITCH_STATUS_SUCCESS) {
 			for (hi = switch_core_hash_first(bl->list); hi; hi = switch_core_hash_next(&hi)) {
@@ -318,8 +308,6 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_blacklist_load)
 	globals.pool = pool;
 
 	switch_core_hash_init(&globals.files);
-	switch_mutex_init(&globals.files_mutex, SWITCH_MUTEX_NESTED, globals.pool);
-
 	switch_core_hash_init(&globals.lists);
 	switch_mutex_init(&globals.lists_mutex, SWITCH_MUTEX_NESTED, globals.pool);
 
