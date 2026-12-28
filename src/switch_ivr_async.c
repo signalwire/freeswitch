@@ -2090,7 +2090,7 @@ static switch_bool_t eavesdrop_callback(switch_media_bug_t *bug, void *user_data
 					ep->demux_frame.data = ep->data;
 					ep->demux_frame.datalen = bytes;
 					ep->demux_frame.samples = bytes / 2;
-					ep->demux_frame.channels = rframe->channels;
+					ep->demux_frame.channels = channels;
 
 					switch_buffer_unlock(ep->r_buffer);
 					switch_core_media_bug_set_read_replace_frame(bug, rframe);
