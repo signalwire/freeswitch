@@ -1872,16 +1872,25 @@ SWITCH_DECLARE(switch_xml_t) switch_xml_parse_file(const char *file)
 
 			close(fd);
 		}
+
+		if (!xml && strcmp(abs, SWITCH_GLOBAL_filenames.conf_name)) {
+			/* Without a document nobody has the path to delete it later. */
+			unlink(new_file);
+		}
 	}
 
   done:
-
-	switch_mutex_unlock(FILE_LOCK);
 
 	if (write_fd) {
 		fclose(write_fd);
 		write_fd = NULL;
 	}
+
+	if (!xml && new_file_tmp) {
+		unlink(new_file_tmp);
+	}
+
+	switch_mutex_unlock(FILE_LOCK);
 
 	switch_safe_free(new_file_tmp);
 	switch_safe_free(new_file);
