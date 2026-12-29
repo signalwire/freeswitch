@@ -44,6 +44,31 @@ RUN git config --global --add safe.directory '*' \
     && git config --global user.name "${MAINTAINER_NAME}" \
     && git config --global user.email "${MAINTAINER_EMAIL}"
 
+# The package repository. The token is used here, above the COPY, before
+# anything of the sources runs. With KEEP_REPO_ACCESS=true the repository
+# stays configured for mk-build-deps below, which installs what
+# debian/control of the sources asks for. With any other value, which is
+# what the build of a pull request from a fork gets, the build dependencies
+# of the published sources are installed right here and the access to the
+# repository is removed before the sources are copied in, so nothing in
+# them can read the token.
+ARG KEEP_REPO_ACCESS=false
+RUN --mount=type=secret,id=REPO_PASSWORD,required=true \
+    sha512sum /run/secrets/REPO_PASSWORD && \
+    case "${KEEP_REPO_ACCESS}" in \
+        true) \
+            curl -sSL https://freeswitch.org/fsget | \
+                bash -s $(cat /run/secrets/REPO_PASSWORD) release \
+            ;; \
+        *) \
+            curl -sSL https://freeswitch.org/fsget | \
+                bash -s $(cat /run/secrets/REPO_PASSWORD) release build-dep && \
+            rm -f /etc/apt/auth.conf \
+                /etc/apt/sources.list.d/freeswitch.list \
+                /etc/apt/sources.list.d/freeswitch.sources \
+            ;; \
+    esac
+
 # Bootstrap and Build
 COPY . ${DATA_DIR}
 WORKDIR ${DATA_DIR}
@@ -51,11 +76,7 @@ RUN echo "export VERSION=$(cat ./build/next-release.txt | tr -d '\n')" | tee -a 
 
 RUN . ~/.env && ./debian/util.sh prep-create-dsc -a armhf ${CODENAME}
 
-RUN --mount=type=secret,id=REPO_PASSWORD,required=true \
-    sha512sum /run/secrets/REPO_PASSWORD && \
-    curl -sSL https://freeswitch.org/fsget | \
-        bash -s $(cat /run/secrets/REPO_PASSWORD) release && \
-    apt-get --quiet update && \
+RUN apt-get --quiet update && \
     mk-build-deps \
         --install \
         --remove debian/control \
