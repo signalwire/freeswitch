@@ -120,6 +120,9 @@ jobs:
       META_FILE_PATH_PREFIX: /var/www/freeswitch/public/${{ matrix.release }}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}
       PLATFORM: ${{ matrix.platform.name }}
       REPO_DOMAIN: "freeswitch.signalwire.com"
+      # The build asks the build service for a temporary token of the package
+      # repository, in place of a stored password
+      REPO_TEMPORARY_TOKEN: true
       TARGET_ARTIFACT_NAME: ${{ matrix.os }}-${{ matrix.version }}-${{ matrix.platform.name }}-public-${{ matrix.release }}-artifact
       UPLOAD_BUILD_ARTIFACTS: >-
         ${{
@@ -134,7 +137,6 @@ jobs:
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
       REPO_USERNAME: "signalwire"
-      REPO_PASSWORD: ${{ secrets.REPOTOKEN }}
 
   # The source archives of a release: freeswitch-<version>.tar.gz and its
   # other forms, each with its checksum files. They go into the folder of the
