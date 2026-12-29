@@ -1,10 +1,6 @@
 name: Release generic source archives
 
 on:
-  push:
-    branches:
-      - 'v1.10'
-      - 'v1.11'
   workflow_dispatch:
     inputs:
       ref:
@@ -17,7 +13,6 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      id-token: write
       contents: read
 
     steps:
@@ -26,18 +21,6 @@ jobs:
         with:
           path: 'code'
           ref: ${{ inputs.ref || github.ref }}
-
-      - name: Checkout reusable actions
-        uses: actions/checkout@v6
-        with:
-          repository: signalwire/actions-template
-          ref: main
-          fetch-depth: 1
-          path: actions
-          persist-credentials: false
-          sparse-checkout: |
-            .github/actions/rclone-s3-sync/action.yml
-          sparse-checkout-cone-mode: false
 
       - name: Install dependencies
         shell: bash
@@ -78,20 +61,7 @@ jobs:
         run: |
           tar -tvzf source_archives.tar.gz
 
-      - name: Upload source tarball to GCS
-        if: github.event_name != 'workflow_dispatch'
-        uses: ./actions/.github/actions/rclone-s3-sync
-        with:
-          SRC: 'source_archives.tar.gz'
-          DST: 'freeswitch/public/release/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}/source_archives.tar.gz'
-          SYNC_TYPE: local-to-remote
-          OPERATION: copyto
-          S3_PROVIDER: gcs-oidc
-          S3_BUCKET: gcs-prod-us-central1-ci-packages-1
-          GCS_WORKLOAD_IDENTITY_PROVIDER: projects/560294807735/locations/global/workloadIdentityPools/github/providers/infrastructure-lives
-
       - name: Upload source tarball as artifact
-        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v7
         with:
           name: source_archives
