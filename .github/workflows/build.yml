@@ -133,6 +133,7 @@ jobs:
           ) ||
           (github.event_name == 'workflow_dispatch' && inputs.publish)
         }}
+      UPLOAD_WITH_GCS: false
       UPLOAD_WITH_R2: true
     secrets:
       GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
@@ -172,27 +173,6 @@ jobs:
         }}
       UPLOAD_WITH_GCS: false
       UPLOAD_WITH_R2: true
-
-  meta:
-    name: "Publish build data to meta-repo"
-    if: >-
-      ${{
-        github.event_name == 'push' &&
-        github.repository == 'signalwire/freeswitch' &&
-        contains(fromJSON('["master", "v1.10", "v1.11"]'), github.ref_name)
-      }}
-    needs:
-      - deb-public
-    permissions:
-      id-token: write
-      contents: read
-    uses: signalwire/actions-template/.github/workflows/meta-repo-content.yml@main
-    with:
-      META_CONTENT: "gs://gcs-prod-us-central1-ci-packages-1/freeswitch/public/{release,unstable}/${{ github.ref_name }}/${{ github.run_id }}-${{ github.run_number }}"
-      META_REPO: signalwire/bamboo_gha_trigger
-      META_REPO_BRANCH: trigger/freeswitch/${{ github.ref_name }}
-    secrets:
-      GH_BOT_DEPLOY_TOKEN: ${{ secrets.PAT }}
 
   # Announces the build to signalwire/freeswitch-package-trigger, which publishes it.
   # META_CONTENT names the folders the deb job uploaded the archives to.
