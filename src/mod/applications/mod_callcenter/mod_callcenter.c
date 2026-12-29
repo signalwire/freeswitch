@@ -1922,6 +1922,11 @@ static void *SWITCH_THREAD_FUNC outbound_agent_thread_run(switch_thread_t *threa
 			switch_safe_free(sql);
 
 			if (atoi(res) == 0) {
+				/* Another agent won this member. Our leg is answered and no longer carries
+				   cc_member_pre_answer_uuid, so the winner's hupall cannot reach it. */
+				if (!strcasecmp(h->agent_type, CC_AGENT_TYPE_CALLBACK)) {
+					switch_channel_hangup(agent_channel, SWITCH_CAUSE_LOSE_RACE);
+				}
 				goto done;
 			}
 			switch_core_session_hupall_matching_var("cc_member_pre_answer_uuid", h->member_uuid, SWITCH_CAUSE_LOSE_RACE);
