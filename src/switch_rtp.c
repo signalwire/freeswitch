@@ -487,6 +487,7 @@ struct switch_rtp {
 	uint32_t missed_count;
 	switch_time_t last_media;
 	uint32_t media_timeout;
+	switch_time_t media_timeout_from;
 	rtp_msg_t write_msg;
 	switch_rtp_crypto_key_t *crypto_keys[SWITCH_RTP_CRYPTO_MAX];
 	int reading;
@@ -7713,14 +7714,63 @@ static switch_status_t read_rtcp_packet(switch_rtp_t *rtp_session, switch_size_t
 	return status;
 }
 
+/* silence is expected before the answer, while either leg is on hold and when the far end said it will not send */
+static switch_bool_t media_timeout_suspended(switch_rtp_t *rtp_session)
+{
+	switch_core_session_t *session = rtp_session->session, *other_session = NULL;
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	switch_media_type_t type = SWITCH_MEDIA_TYPE_AUDIO;
+	switch_media_flow_t flow;
+	switch_bool_t held = SWITCH_FALSE;
+
+	if (!switch_channel_test_flag(channel, CF_ANSWERED) || switch_channel_test_flag(channel, CF_PROTO_HOLD)) {
+		return SWITCH_TRUE;
+	}
+
+	if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
+		type = SWITCH_MEDIA_TYPE_VIDEO;
+	} else if (rtp_session->flags[SWITCH_RTP_FLAG_TEXT]) {
+		type = SWITCH_MEDIA_TYPE_TEXT;
+	}
+
+	flow = switch_core_session_remote_media_flow(session, type);
+
+	if (flow == SWITCH_MEDIA_FLOW_RECVONLY || flow == SWITCH_MEDIA_FLOW_INACTIVE) {
+		return SWITCH_TRUE;
+	}
+
+	if (switch_core_session_get_partner(session, &other_session) == SWITCH_STATUS_SUCCESS) {
+		held = switch_channel_test_flag(switch_core_session_get_channel(other_session), CF_PROTO_HOLD) ? SWITCH_TRUE : SWITCH_FALSE;
+		switch_core_session_rwunlock(other_session);
+	}
+
+	return held;
+}
+
 static void check_timeout(switch_rtp_t *rtp_session)
 {
 
 	switch_time_t now = switch_micro_time_now();
+	switch_time_t from = rtp_session->last_media;
+	switch_channel_timetable_t *times;
 	uint32_t elapsed = 0;
 
-	if (now >= rtp_session->last_media) {
-		elapsed = (now - rtp_session->last_media) / 1000;
+	if (media_timeout_suspended(rtp_session)) {
+		/* not last_media: ICE uses it to decide when to move to another address */
+		rtp_session->media_timeout_from = now;
+		return;
+	}
+
+	if (rtp_session->media_timeout_from > from) {
+		from = rtp_session->media_timeout_from;
+	}
+
+	if ((times = switch_channel_get_timetable(switch_core_session_get_channel(rtp_session->session))) && times->answered > from) {
+		from = times->answered;
+	}
+
+	if (now >= from) {
+		elapsed = (now - from) / 1000;
 	}
 
 	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG10,

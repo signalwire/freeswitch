@@ -349,6 +349,7 @@ struct switch_ivr_bridge_data {
 	void *session_data;
 	int clean_exit;
 	int done;
+	int media_timeout;
 	struct switch_ivr_bridge_data *other_leg_data;
 };
 typedef struct switch_ivr_bridge_data switch_ivr_bridge_data_t;
@@ -942,6 +943,8 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 	switch_channel_clear_flag(chan_b, CF_VIDEO_BLANK);
 
 	switch_core_session_kill_channel(session_b, SWITCH_SIG_BREAK);
+	/* read here, while session_b is still locked */
+	data->media_timeout = switch_channel_get_cause(chan_b) == SWITCH_CAUSE_MEDIA_TIMEOUT;
 	data->done = 1;
 	switch_core_session_video_reset(session_a);
 	switch_core_session_video_reset(session_b);
@@ -1024,7 +1027,7 @@ static switch_status_t audio_bridge_on_exchange_media(switch_core_session_t *ses
 					}
 					
 				} else {
-					switch_channel_hangup(channel, SWITCH_CAUSE_NORMAL_CLEARING);
+					switch_channel_hangup(channel, bd->media_timeout ? SWITCH_CAUSE_MEDIA_TIMEOUT : SWITCH_CAUSE_NORMAL_CLEARING);
 				}
 			}
 		}
@@ -1918,6 +1921,9 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 			if (switch_channel_test_flag(peer_channel, CF_INTERCEPTED)) {
 				switch_channel_set_flag(peer_channel, CF_INTERCEPT);
 			}
+			switch_channel_hangup(caller_channel, cause);
+		} else if (cause == SWITCH_CAUSE_MEDIA_TIMEOUT) {
+			/* nobody is left to talk to: close this leg too, even without hangup_after_bridge */
 			switch_channel_hangup(caller_channel, cause);
 		}
 

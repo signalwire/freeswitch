@@ -5336,17 +5336,14 @@ SWITCH_DECLARE(uint8_t) switch_core_media_negotiate_sdp(switch_core_session_t *s
 					switch_channel_set_variable(session->channel, "media_audio_mode", "sendonly");
 					recvonly = 1;
 
-					a_engine->media_timeout = 0;
-					a_engine->media_hold_timeout = 0;
-
+					/* media_timeout stays: check_timeout() does not count while the far end is recvonly */
 					if (switch_rtp_ready(a_engine->rtp_session)) {
-						switch_rtp_set_max_missed_packets(a_engine->rtp_session, 0);
-						a_engine->max_missed_hold_packets = 0;
-						a_engine->max_missed_packets = 0;
-						switch_rtp_set_media_timeout(a_engine->rtp_session, a_engine->media_timeout);
+						if (!a_engine->media_timeout) {
+							switch_rtp_set_max_missed_packets(a_engine->rtp_session, 0);
+							a_engine->max_missed_hold_packets = 0;
+							a_engine->max_missed_packets = 0;
+						}
 					} else {
-						switch_channel_set_variable(session->channel, "media_timeout_audio", "0");
-						switch_channel_set_variable(session->channel, "media_hold_timeout_audio", "0");
 						switch_channel_set_variable(session->channel, "rtp_timeout_sec", "0");
 						switch_channel_set_variable(session->channel, "rtp_hold_timeout_sec", "0");
 					}
@@ -6640,6 +6637,11 @@ SWITCH_DECLARE(int) switch_core_media_toggle_hold(switch_core_session_t *session
 			}
 
 			if (b_channel) {
+				/* the other leg was not counting either while this one was on hold */
+				if (b_session->media_handle && switch_rtp_ready(b_session->media_handle->engines[SWITCH_MEDIA_TYPE_AUDIO].rtp_session)) {
+					switch_rtp_reset_media_timer(b_session->media_handle->engines[SWITCH_MEDIA_TYPE_AUDIO].rtp_session);
+				}
+
 				if (switch_channel_test_flag(session->channel, CF_HOLD)) {
 					switch_ivr_unhold(b_session);
 					switch_channel_clear_flag(session->channel, CF_SUSPEND);

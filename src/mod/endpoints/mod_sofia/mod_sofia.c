@@ -499,7 +499,11 @@ switch_status_t sofia_on_hangup(switch_core_session_t *session)
 		val = switch_channel_get_variable(tech_pvt->channel, "disable_q850_reason");
 
 		if (!val || switch_false(val)) {
-			if ((val = switch_channel_get_variable(tech_pvt->channel, "sip_reason"))) {
+			if (cause == SWITCH_CAUSE_MEDIA_TIMEOUT) {
+				/* before sip_reason, which may come from a contact that refused before the answer; 804 is not a
+				   SIP status code (RFC 3326) */
+				reason = switch_core_session_sprintf(session, "SIP;cause=408;text=\"Media Timeout\"");
+			} else if ((val = switch_channel_get_variable(tech_pvt->channel, "sip_reason"))) {
 				reason = switch_core_session_sprintf(session, "%s", val);
 			} else {
 				if ((switch_channel_test_flag(channel, CF_INTERCEPT) || cause == SWITCH_CAUSE_PICKED_OFF || cause == SWITCH_CAUSE_LOSE_RACE)
