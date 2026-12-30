@@ -178,7 +178,7 @@ FST_CORE_BEGIN(".")
 			switch_codec_t write_codec = { 0 };
 			switch_size_t len = 960;
 			uint32_t encoded_len;
-			unsigned int pages = 0;
+			// unsigned int pages = 0;
 			/*
 			General
 			Complete name                            : sounds/audiocheck.net_sin_1000Hz_-3dBFS_6s.wav
@@ -253,7 +253,7 @@ FST_CORE_BEGIN(".")
 				fst_check(status == SWITCH_STATUS_SUCCESS);
 
 				if (encoded_len) {
-					pages++;
+					// pages++;
 					status = switch_core_codec_decode(&read_codec, NULL, &encbuf, encoded_len, filerate, &decbuf, &decoded_len, &rate, &flags);
 					switch_core_timer_next(&timer);
 					fst_check(status == SWITCH_STATUS_SUCCESS);
