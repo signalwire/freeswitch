@@ -371,6 +371,27 @@ int udptl_rx_packet(udptl_state_t *s, const uint8_t buf[], int len)
 
 /*- End of function --------------------------------------------------------*/
 
+/* The encoded size of an open type of num_octets octets. Our packets never reach the
+   fragmented sizes (0x4000 octets and up). */
+static int open_type_size(int num_octets)
+{
+	if (num_octets == 0)
+		num_octets = 1;
+	return ((num_octets < 0x80) ? 1 : 2) + num_octets;
+}
+
+/* The most a built packet may hold: the far end limit, and never more than the caller's
+   buffer, which must be LOCAL_FAX_MAX_DATAGRAM octets long. */
+static int udptl_tx_limit(udptl_state_t *s)
+{
+	if (s->far_max_datagram_size <= 0 || s->far_max_datagram_size > LOCAL_FAX_MAX_DATAGRAM)
+		return LOCAL_FAX_MAX_DATAGRAM;
+	return s->far_max_datagram_size;
+}
+
+/* buf must have room for LOCAL_FAX_MAX_DATAGRAM octets. Nothing is ever written beyond that.
+   Error recovery entries which do not fit within the far end's maximum datagram size are
+   left out. The primary packet is always sent whole, or not at all. */
 int udptl_build_packet(udptl_state_t *s, uint8_t buf[], const uint8_t msg[], int msg_len)
 {
 	uint8_t fec[LOCAL_FAX_MAX_DATAGRAM] = { 0 };
@@ -385,12 +406,17 @@ int udptl_build_packet(udptl_state_t *s, uint8_t buf[], const uint8_t msg[], int
 	int limit;
 	int high_tide;
 	int len_before_entries;
-	int previous_len;
+	int room;
 
 	/* UDPTL cannot cope with zero length messages, and our buffering for redundancy limits their
 	   maximum length. */
 	if (msg_len < 1 || msg_len > LOCAL_FAX_MAX_DATAGRAM)
 		return -1;
+	/* The sequence number, the primary packet and the smallest error recovery header
+	   (4 octets with FEC, 2 otherwise) must fit in the caller's buffer. */
+	if (2 + open_type_size(msg_len) + ((s->error_correction_scheme == UDPTL_ERROR_CORRECTION_FEC) ? 4 : 2) > LOCAL_FAX_MAX_DATAGRAM)
+		return -1;
+	room = udptl_tx_limit(s);
 	seq = s->tx_seq_no & 0xFFFF;
 
 	/* Map the sequence number to an entry in the circular buffer */
@@ -425,9 +451,13 @@ int udptl_build_packet(udptl_state_t *s, uint8_t buf[], const uint8_t msg[], int
 	case UDPTL_ERROR_CORRECTION_REDUNDANCY:
 		/* Encode the error recovery type */
 		buf[len++] = 0x00;
-		if (s->tx_seq_no > s->error_correction_entries)
-			entries = s->error_correction_entries;
-		else
+		entries = s->error_correction_entries;
+		/* Older entries than this have been overwritten in the circular buffer */
+		if (entries > UDPTL_BUF_MASK)
+			entries = UDPTL_BUF_MASK;
+		if (entries < 0)
+			entries = 0;
+		if (s->tx_seq_no < entries)
 			entries = s->tx_seq_no;
 		len_before_entries = len;
 		/* The number of entries will always be small, so it is pointless allowing
@@ -436,42 +466,69 @@ int udptl_build_packet(udptl_state_t *s, uint8_t buf[], const uint8_t msg[], int
 			return -1;
 		/* Encode the elements */
 		for (m = 0; m < entries; m++) {
-			previous_len = len;
 			j = (entry - m - 1) & UDPTL_BUF_MASK;
-			if (encode_open_type(buf, &len, s->tx[j].buf, s->tx[j].buf_len) < 0)
-				return -1;
-
-			/* If we have exceeded the far end's max datagram size, don't include this last chunk,
-			   and stop trying to add more. */
-			if (len > s->far_max_datagram_size) {
-				len = previous_len;
+			/* Check the room before writing anything. If this entry would exceed the far end's
+			   maximum datagram size, or our buffer, leave it and any older ones out. */
+			if (s->tx[j].buf_len < 1 || len + open_type_size(s->tx[j].buf_len) > room) {
 				if (encode_length(buf, &len_before_entries, m) < 0)
 					return -1;
 				break;
-            }
+			}
+			if (encode_open_type(buf, &len, s->tx[j].buf, s->tx[j].buf_len) < 0)
+				return -1;
 		}
 		break;
 	case UDPTL_ERROR_CORRECTION_FEC:
 		span = s->error_correction_span;
 		entries = s->error_correction_entries;
-		if (seq < s->error_correction_span * s->error_correction_entries) {
+		/* The far end can hold only LOCAL_FAX_MAX_FEC_PACKETS entries, and the packets an entry
+		   covers must still be in the circular buffer */
+		if (entries > LOCAL_FAX_MAX_FEC_PACKETS)
+			entries = LOCAL_FAX_MAX_FEC_PACKETS;
+		if (span < 1 || entries < 1) {
+			span = 0;
+			entries = 0;
+		} else if (span*entries > UDPTL_BUF_MASK) {
+			span = UDPTL_BUF_MASK/entries;
+		}
+		if (span > 0 && seq < span*entries) {
 			/* In the initial stages, wind up the FEC smoothly */
-			entries = seq / s->error_correction_span;
-			if (seq < s->error_correction_span)
+			entries = seq/span;
+			if (seq < span)
 				span = 0;
 		}
+		/* The far end works out which packets an entry covers from the number of entries,
+		   so entries cannot be left off the end of the list. Use as many entries as fit
+		   (perhaps none). */
+		while (entries > 0) {
+			int need;
+
+			need = len + 4;
+			for (m = 0; m < entries; m++) {
+				limit = (entry + m) & UDPTL_BUF_MASK;
+				high_tide = 0;
+				for (i = (limit - span * entries) & UDPTL_BUF_MASK; i != limit; i = (i + entries) & UDPTL_BUF_MASK) {
+					if (high_tide < s->tx[i].buf_len)
+						high_tide = s->tx[i].buf_len;
+				}
+				need += open_type_size(high_tide);
+			}
+			if (need <= room)
+				break;
+			entries--;
+		}
+		if (entries == 0)
+			span = 0;
 		/* Encode the error recovery type */
 		buf[len++] = 0x80;
 		/* Span is defined as an inconstrained integer, which it dumb. It will only
 		   ever be a small value. Treat it as such. */
 		buf[len++] = 1;
 		buf[len++] = (uint8_t) span;
-		len_before_entries = len;
 		/* The number of entries is defined as a length, but will only ever be a small
 		   value. Treat it as such. */
 		buf[len++] = (uint8_t) entries;
 		for (m = 0; m < entries; m++) {
-			previous_len = len;
 			/* Make an XOR'ed entry the maximum length */
 			limit = (entry + m) & UDPTL_BUF_MASK;
 			high_tide = 0;
@@ -489,14 +546,6 @@ int udptl_build_packet(udptl_state_t *s, uint8_t buf[], const uint8_t msg[], int
 			}
 			if (encode_open_type(buf, &len, fec, high_tide) < 0)
 				return -1;
-
-			/* If we have exceeded the far end's max datagram size, don't include this last chunk,
-			   and stop trying to add more. */
-			if (len > s->far_max_datagram_size) {
-				len = previous_len;
-				buf[len_before_entries] = (uint8_t) m;
-				break;
-			}
 		}
 		break;
 	}
