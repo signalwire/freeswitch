@@ -324,9 +324,13 @@ static void v34_report(pvt_t *pvt, switch_channel_t *channel, t30_stats_t *t, sw
 	int data_rate = 0;
 	int control_rate = 0;
 	int used = 0;
+	const char *end_reason = NULL;
 
 	if (pvt->fax_state && pvt->t30 == fax_get_t30_state(pvt->fax_state)) {
 		used = fax_get_v34_rates(pvt->fax_state, &data_rate, &control_rate);
+#if defined(SPANDSP_HAS_V34_END_REASON)
+		end_reason = fax_get_v34_end_reason(pvt->fax_state);
+#endif
 	}
 	if (used) {
 		t->bit_rate = data_rate;
@@ -336,11 +340,19 @@ static void v34_report(pvt_t *pvt, switch_channel_t *channel, t30_stats_t *t, sw
 		if (used) {
 			switch_channel_set_variable_printf(channel, "fax_v34_control_rate", "%d", control_rate);
 		}
+		/* Why this end ended a V.34 call: primary_floor (DCN, pages failed at the lowest
+		   rate) or control_channel_lost (dropped). Unset otherwise. */
+		if (end_reason) {
+			switch_channel_set_variable(channel, "fax_v34_end_reason", end_reason);
+		}
 	}
 	if (event) {
 		switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-v34-used", used ? "true" : "false");
 		if (used) {
 			switch_event_add_header(event, SWITCH_STACK_BOTTOM, "fax-v34-control-rate", "%d", control_rate);
+		}
+		if (end_reason) {
+			switch_event_add_header_string(event, SWITCH_STACK_BOTTOM, "fax-v34-end-reason", end_reason);
 		}
 	}
 #endif
