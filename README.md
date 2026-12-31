@@ -48,8 +48,8 @@ Pre-built packages are provided for FreeSWITCH Enterprise only:
 
 ## Downloads
 
-  * [Tarballs](https://files.freeswitch.org/releases/freeswitch/)
-  * [Windows Installer](http://files.freeswitch.org/windows/installer/x64/)
+  * [Commercial Modules](https://repo.freeswitch.net/commercial-modules/)
+  * [Tarballs](https://repo.freeswitch.net/freeswitch-releases/)
   * [Windows Sound Packages](https://github.com/freeswitch/freeswitch-sounds/releases)
 
 ## Contributions
