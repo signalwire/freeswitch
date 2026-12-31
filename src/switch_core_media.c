@@ -306,7 +306,14 @@ SWITCH_DECLARE(switch_rtp_crypto_key_type_t) switch_core_media_crypto_str2type(c
 	int i;
 
 	for (i = 0; i < CRYPTO_INVALID; i++) {
-		if (!strncasecmp(str, SUITES[i].name, strlen(SUITES[i].name)) || (SUITES[i].alias && strlen(SUITES[i].alias) && !strncasecmp(str, SUITES[i].alias, strlen(SUITES[i].alias)))) {
+		size_t name_len = strlen(SUITES[i].name);
+		size_t alias_len = SUITES[i].alias ? strlen(SUITES[i].alias) : 0;
+
+		/* Match on a full token, not just a prefix, so a shorter suite name (eg "AEAD_AES_256_GCM")
+		   can't shadow a longer one that starts with it (eg "AEAD_AES_256_GCM_8") regardless of
+		   SUITES[] ordering. */
+		if ((!strncasecmp(str, SUITES[i].name, name_len) && (str[name_len] == '\0' || str[name_len] == ' ')) ||
+			(alias_len && !strncasecmp(str, SUITES[i].alias, alias_len) && (str[alias_len] == '\0' || str[alias_len] == ' '))) {
 			return SUITES[i].type;
 		}
 	}
@@ -1607,7 +1614,7 @@ static void switch_core_session_parse_crypto_prefs(switch_core_session_t *sessio
 	char *suites = NULL;
 	switch_media_handle_t *smh;
 	char *fields[CRYPTO_INVALID+1];
-	int argc = 0, i = 0, j = 0, k = 0;
+	int argc = 0, i = 0, k = 0;
 
 	if (!(smh = session->media_handle)) {
 		return;
@@ -1656,20 +1663,20 @@ static void switch_core_session_parse_crypto_prefs(switch_core_session_t *sessio
 	}
 
 	if (smh->crypto_mode != CRYPTO_MODE_FORBIDDEN && !zstr(suites)) {
-		argc = switch_split((char *)suites, ':', fields);
+		/* Work on a copy so we don't split the channel variable in place, and accept commas as well as
+		   colons since that's what the docs and vars.xml describe (GH #920). switch_split() trims the
+		   spaces around each field. */
+		suites = switch_core_session_strdup(session, suites);
+		switch_replace_char(suites, ',', ':', SWITCH_FALSE);
+
+		argc = switch_split(suites, ':', fields);
 
 		for (i = 0; i < argc; i++) {
-			int ok = 0;
+			switch_rtp_crypto_key_type_t stype = switch_core_media_crypto_str2type(fields[i]);
 
-			for (j = 0; j < CRYPTO_INVALID; j++) {
-				if (!strcasecmp(fields[i], SUITES[j].name)) {
-					smh->crypto_suite_order[k++] = SUITES[j].type;
-					ok++;
-					break;
-				}
-			}
-
-			if (!ok) {
+			if (stype != CRYPTO_INVALID) {
+				smh->crypto_suite_order[k++] = stype;
+			} else {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_WARNING, "INVALID SUITE SUPPLIED\n");
 			}
 
@@ -1692,6 +1699,9 @@ SWITCH_DECLARE(int) switch_core_session_check_incoming_crypto(switch_core_sessio
 	int use_alias = 0;
 	switch_rtp_engine_t *engine;
 	switch_media_handle_t *smh;
+	char *crypto_cpy;
+	char *fields[4];
+	unsigned int crypto_argc;
 
 	if (!(smh = session->media_handle)) {
 		return 0;
@@ -1710,24 +1720,29 @@ SWITCH_DECLARE(int) switch_core_session_check_incoming_crypto(switch_core_sessio
 	}
 	engine = &session->media_handle->engines[type];
 
-	for (i = 0; smh->crypto_suite_order[i] != CRYPTO_INVALID; i++) {
-		switch_rtp_crypto_key_type_t j = SUITES[smh->crypto_suite_order[i]].type;
+	crypto_cpy = switch_core_session_strdup(session, crypto);
+	crypto_argc = switch_split(crypto_cpy, ' ', fields);
 
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "looking for crypto suite [%s]alias=[%s] in [%s]\n", SUITES[j].name, SUITES[j].alias, crypto);
+	if (crypto_argc > 2) {
+		for (i = 0; smh->crypto_suite_order[i] != CRYPTO_INVALID; i++) {
+			switch_rtp_crypto_key_type_t j = SUITES[smh->crypto_suite_order[i]].type;
 
-		if (switch_stristr(SUITES[j].alias, crypto)) {
-			use_alias = 1;
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "looking for crypto suite [%s]alias=[%s] in [%s]\n", SUITES[j].name, SUITES[j].alias, crypto);
+
+			if (!zstr(SUITES[j].alias) && !strcasecmp(SUITES[j].alias, fields[1])) {
+				use_alias = 1;
+			}
+
+			if (use_alias || !strcasecmp(SUITES[j].name, fields[1])) {
+				ctype = SUITES[j].type;
+				vval = use_alias ? SUITES[j].alias : SUITES[j].name;
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Found suite %s\n", vval);
+				switch_channel_set_variable(session->channel, "rtp_secure_media_negotiated", vval);
+				break;
+			}
+
+			use_alias = 0;
 		}
-		
-		if (use_alias || switch_stristr(SUITES[j].name, crypto)) {
-			ctype = SUITES[j].type;
-			vval = use_alias ? SUITES[j].alias : SUITES[j].name;
-			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Found suite %s\n", vval);
-			switch_channel_set_variable(session->channel, "rtp_secure_media_negotiated", vval);
-			break;
-		}
-
-		use_alias = 0;
 	}
 
 	if (engine->ssec[engine->crypto_type].remote_crypto_key && switch_rtp_ready(engine->rtp_session)) {
