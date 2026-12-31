@@ -945,6 +945,9 @@ BuildRequires:	perl-ExtUtils-Embed
 Summary:	JavaScript support for the FreeSWITCH open source telephony platform, using Google V8 JavaScript engine
 Group:		System/Libraries
 Requires:	%{name} = %{version}-%{release}
+# mod_v8 links to the shared libnode. On RHEL 9 based dists enable a module stream that ships it:
+# dnf module enable nodejs:24
+BuildRequires:	nodejs-devel
 
 %description v8
 %endif
@@ -2016,9 +2019,6 @@ fi
 %if %{build_mod_v8}
 %files v8
 %{MODINSTDIR}/mod_v8*.so*
-%{LIBDIR}/libv8.so
-%{LIBDIR}/libicui18n.so
-%{LIBDIR}/libicuuc.so
 %endif
 %config(noreplace) %attr(0640, freeswitch, daemon) %{sysconfdir}/autoload_configs/v8.conf.xml
 
