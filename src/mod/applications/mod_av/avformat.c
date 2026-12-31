@@ -799,11 +799,21 @@ static switch_status_t open_video(AVFormatContext *fc, const AVCodec *codec, Med
 
 	c = av_get_codec_context(mst);
 
+	/* The encoders refuse odd dimensions (e.g. a shared window of 1365x767) */
+	if (c->width % 2) {
+		c->width += 1;
+	}
+
+	if (c->height % 2) {
+		c->height += 1;
+	}
+
 	/* open the codec */
 	ret = avcodec_open2(c, codec, NULL);
 	if (ret < 0) {
 		char ebuf[255] = "";
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Could not open video codec: %s\n", get_error_text(ret, ebuf, sizeof(ebuf)));
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Could not open video codec (%s) %dx%d: %s\n",
+						  codec && codec->long_name ? codec->long_name : "unknown", c->width, c->height, get_error_text(ret, ebuf, sizeof(ebuf)));
 
 		return status;
 	}
