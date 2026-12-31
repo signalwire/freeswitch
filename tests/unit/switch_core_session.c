@@ -108,6 +108,44 @@ static switch_status_t expand_fail_second_callback(const char *name, const char 
 	return stream->raw_write_function(stream, (uint8_t *) value, strlen(value));
 }
 
+/* Leaves the frame in place so that the core encodes the caller's frame */
+static switch_bool_t write_replace_passthrough_callback(switch_media_bug_t *bug, void *user_data, switch_abc_type_t type)
+{
+	return SWITCH_TRUE;
+}
+
+typedef struct {
+	switch_mutex_t *mutex;
+	int locked;
+} mutex_trylock_t;
+
+static void *SWITCH_THREAD_FUNC mutex_trylock_thread(switch_thread_t *thread, void *obj)
+{
+	mutex_trylock_t *trylock = (mutex_trylock_t *) obj;
+
+	if (switch_mutex_trylock(trylock->mutex) == SWITCH_STATUS_SUCCESS) {
+		trylock->locked = 1;
+		switch_mutex_unlock(trylock->mutex);
+	}
+
+	return NULL;
+}
+
+/* Returns 1 when another thread can lock the mutex, so no thread holds it */
+static int mutex_is_free(switch_mutex_t *mutex, switch_memory_pool_t *pool)
+{
+	mutex_trylock_t trylock = { mutex, 0 };
+	switch_thread_t *thread = NULL;
+	switch_threadattr_t *thd_attr = NULL;
+	switch_status_t retval;
+
+	switch_threadattr_create(&thd_attr, pool);
+	switch_thread_create(&thread, thd_attr, mutex_trylock_thread, &trylock, pool);
+	switch_thread_join(&retval, thread);
+
+	return trylock.locked;
+}
+
 FST_CORE_BEGIN("./conf")
 {
 	FST_SUITE_BEGIN(switch_core_session)
@@ -318,6 +356,39 @@ FST_CORE_BEGIN("./conf")
 			if (out != in) {
 				switch_safe_free(out);
 			}
+		}
+		FST_SESSION_END()
+
+		FST_SESSION_BEGIN(write_frame_noop_encode_unlocks_frame_codec)
+		{
+			switch_codec_t *write_codec = switch_core_session_get_write_codec(fst_session);
+			switch_codec_t frame_codec = { 0 };
+			switch_media_bug_t *bug = NULL;
+			switch_frame_t frame = { 0 };
+			unsigned char data[SWITCH_RECOMMENDED_BUFFER_SIZE] = { 0 };
+
+			fst_requires(write_codec && write_codec->implementation);
+			fst_requires(switch_core_codec_init(&frame_codec, "L16", NULL, NULL, write_codec->implementation->actual_samples_per_second,
+											   write_codec->implementation->microseconds_per_packet / 1000, 1,
+											   SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE, NULL, fst_pool) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_core_media_bug_add(fst_session, "test", NULL, write_replace_passthrough_callback, NULL, 0, SMBF_WRITE_REPLACE, &bug) == SWITCH_STATUS_SUCCESS);
+
+			/* an L16 frame with its own codec, at the rate and ptime of the write codec, so the encode is a NOOP */
+			frame.codec = &frame_codec;
+			frame.data = data;
+			frame.buflen = sizeof(data);
+			frame.datalen = frame_codec.implementation->decoded_bytes_per_packet;
+			frame.samples = frame_codec.implementation->samples_per_packet;
+			frame.rate = frame_codec.implementation->actual_samples_per_second;
+			frame.channels = 1;
+
+			fst_check(switch_core_session_write_frame(fst_session, &frame, SWITCH_IO_FLAG_NONE, 0) == SWITCH_STATUS_SUCCESS);
+			fst_check(frame.codec == write_codec);
+			fst_check(mutex_is_free(frame_codec.mutex, fst_pool));
+			fst_check(mutex_is_free(write_codec->mutex, fst_pool));
+
+			switch_core_media_bug_remove(fst_session, &bug);
+			switch_core_codec_destroy(&frame_codec);
 		}
 		FST_SESSION_END()
 	}
