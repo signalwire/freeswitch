@@ -27,6 +27,69 @@
 #include <switch.h>
 #include <test/switch_test.h>
 
+#define TEST_DTLS_FP "sha-256 4A:AD:B9:B1:3F:82:18:3B:54:02:12:DF:3E:5D:49:6B:19:E5:7C:AB:3D:A4:34:0D:16:6A:DF:28:A7:4E:CB:0E"
+
+static int negotiate_dtls_offer(const char *secure_media, const char *session_attrs, const char *media_attrs)
+{
+	switch_core_session_t *session = NULL;
+	switch_channel_t *channel;
+	switch_call_cause_t cause;
+	switch_core_media_params_t *mparams;
+	switch_media_handle_t *media_handle = NULL;
+	uint8_t p = 0;
+	char *r_sdp;
+	int match = -1;
+
+	if (!switch_rtp_has_dtls()) {
+		return -1;
+	}
+
+	if (switch_ivr_originate(NULL, &session, &cause, "null/+15553334444", 2, NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) != SWITCH_STATUS_SUCCESS || !session) {
+		return -1;
+	}
+
+	channel = switch_core_session_get_channel(session);
+
+	mparams = switch_core_session_alloc(session, sizeof(*mparams));
+	mparams->num_codecs = 1;
+	mparams->inbound_codec_string = switch_core_session_strdup(session, "PCMU");
+	mparams->outbound_codec_string = switch_core_session_strdup(session, "PCMU");
+	mparams->rtpip = switch_core_session_strdup(session, "127.0.0.1");
+
+	if (switch_media_handle_create(&media_handle, session, mparams) != SWITCH_STATUS_SUCCESS) {
+		goto done;
+	}
+
+	switch_channel_set_flag(channel, CF_DTLS_OK);
+	switch_channel_set_variable(channel, "absolute_codec_string", "PCMU");
+	switch_channel_set_variable(channel, "rtp_secure_media", secure_media);
+
+	r_sdp = switch_core_session_sprintf(session,
+		"v=0\r\n"
+		"o=- 1632033305 1632033306 IN IP4 127.0.0.1\r\n"
+		"s=-\r\n"
+		"c=IN IP4 127.0.0.1\r\n"
+		"t=0 0\r\n"
+		"%s"
+		"m=audio 11114 RTP/SAVP 0\r\n"
+		"a=rtpmap:0 PCMU/8000\r\n"
+		"a=setup:actpass\r\n"
+		"a=rtcp-mux\r\n"
+		"%s",
+		session_attrs, media_attrs);
+
+	switch_core_media_prepare_codecs(session, SWITCH_FALSE);
+	match = switch_core_media_negotiate_sdp(session, r_sdp, &p, SDP_OFFER);
+
+ done:
+
+	switch_media_handle_destroy(session);
+	switch_channel_hangup(channel, SWITCH_CAUSE_NORMAL_CLEARING);
+	switch_core_session_rwunlock(session);
+
+	return match;
+}
+
 FST_CORE_BEGIN("./conf")
 {
 	FST_SUITE_BEGIN(switch_core_media)
@@ -136,6 +199,21 @@ FST_CORE_BEGIN("./conf")
 				switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
 				switch_core_session_rwunlock(session);
 			}
+		}
+		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_dtls_fingerprint_counts_as_crypto)
+		{
+			const char *fp_line = "a=fingerprint:" TEST_DTLS_FP "\r\n";
+
+			fst_xcheck(negotiate_dtls_offer("mandatory", "", fp_line) == 1,
+				"mandatory: media-level a=fingerprint satisfies crypto");
+			fst_xcheck(negotiate_dtls_offer("mandatory", fp_line, "") == 1,
+				"mandatory: session-level a=fingerprint satisfies crypto (RFC 8122)");
+			fst_xcheck(negotiate_dtls_offer("mandatory", "", "") == 0,
+				"mandatory: no fingerprint and no a=crypto is rejected");
+			fst_xcheck(negotiate_dtls_offer("optional", fp_line, "") == 1,
+				"optional: session-level a=fingerprint is accepted");
 		}
 		FST_TEST_END()
 	}
