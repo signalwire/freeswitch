@@ -122,6 +122,7 @@ typedef struct enc_stats enc_stats_t;
 
 struct codec_control_state {
 	int keep_fec;
+	int enforce_fec; /* per call; opus_prefs.keep_fec until the bitrate control turns it off or back on */
 	opus_int32 current_bitrate;
 	opus_int32 wanted_bitrate;
 	uint32_t increase_step;
@@ -655,6 +656,8 @@ static switch_status_t switch_opus_init(switch_codec_t *codec, switch_codec_flag
 		if (plpct) {
 			opus_encoder_ctl(context->encoder_object, OPUS_SET_PACKET_LOSS_PERC(plpct));
 		}
+
+		context->control_state.enforce_fec = opus_prefs.keep_fec;
 
 		if (opus_codec_settings.useinbandfec) {
 			/* FEC on the encoder: start the call with a preconfigured packet loss percentage */
@@ -1248,14 +1251,14 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 				plpct = 100;
 			}
 
-			if (opus_prefs.keep_fec) {
+			if (context->control_state.enforce_fec) {
 				opus_encoder_ctl(context->encoder_object, OPUS_SET_PACKET_LOSS_PERC(plpct));
 			} else {
 				calc = plpct % 10;
 				plpct = plpct - calc + ( calc ? 10 : 0);
 			}
 			if (plpct != context->old_plpct) {
-				if (opus_prefs.keep_fec) {
+				if (context->control_state.enforce_fec) {
 					if (plpct > 10) {
 					/* this will increase bitrate a little bit, just to keep FEC enabled */
 						switch_opus_keep_fec_enabled(codec);
@@ -1312,7 +1315,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					if (opus_prefs.maxaveragebitrate > current_bitrate) {
 						opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(current_bitrate+br_step));
 						if ((context->control_state.keep_fec) && (current_bitrate > SWITCH_OPUS_MIN_FEC_BITRATE)) {
-							opus_prefs.keep_fec = 1; /* enable back FEC if it was disabled by SCC_AUDIO_ADJUST_BITRATE, we have enough network bandwidth now */
+							context->control_state.enforce_fec = 1; /* enable back FEC if it was disabled by SCC_AUDIO_ADJUST_BITRATE, we have enough network bandwidth now */
 						}
 						if (globals.debug || context->debug) {
 							switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (increase)\n", current_bitrate+br_step);
@@ -1325,7 +1328,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 						if (context->control_state.keep_fec) {
 							/* no point to try to keep FEC enabled anymore,
 							 * we're low on network bandwidth (that's why we ended up here) */
-							opus_prefs.keep_fec = 0;
+							context->control_state.enforce_fec = 0;
 						}
 						opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(current_bitrate-br_step));
 						if (globals.debug || context->debug) {
@@ -1336,7 +1339,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					/*restore default bitrate */
 					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(opus_prefs.maxaveragebitrate));
 					if (context->control_state.keep_fec) {
-						opus_prefs.keep_fec = 1; /* enable back FEC, we have enough network bandwidth now */
+						context->control_state.enforce_fec = 1; /* enable back FEC, we have enough network bandwidth now */
 					}
 					if (globals.debug || context->debug) {
 						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (configured maxaveragebitrate)\n", opus_prefs.maxaveragebitrate);
@@ -1345,7 +1348,7 @@ static switch_status_t switch_opus_control(switch_codec_t *codec,
 					/* set Opus minimum bitrate */
 					opus_encoder_ctl(context->encoder_object, OPUS_SET_BITRATE(SWITCH_OPUS_MIN_BITRATE));
 					if (context->control_state.keep_fec) {
-						opus_prefs.keep_fec = 0; /* do not enforce FEC anymore, we're low on network bandwidth */
+						context->control_state.enforce_fec = 0; /* do not enforce FEC anymore, we're low on network bandwidth */
 					}
 					if (globals.debug || context->debug) {
 						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(codec->session), SWITCH_LOG_DEBUG, "Opus encoder: Adjusting bitrate to %d (minimum)\n", SWITCH_OPUS_MIN_BITRATE);
