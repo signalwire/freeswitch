@@ -271,7 +271,12 @@ SWITCH_DECLARE(void) switch_core_screen_size(int *x, int *y)
 
 #elif defined(TIOCGWINSZ)
 	struct winsize w;
-	ioctl(0, TIOCGWINSZ, &w);
+
+	if (ioctl(0, TIOCGWINSZ, &w) == -1 || !w.ws_col || !w.ws_row) {
+		/* not a terminal (e.g. backgrounded or piped): fall back to a sane default */
+		w.ws_col = 80;
+		w.ws_row = 24;
+	}
 
 	if (x) *x = w.ws_col;
 	if (y) *y = w.ws_row;
@@ -1282,6 +1287,7 @@ static void load_mime_types(void)
 	fd = fopen(mime_path, "rb");
 
 	if (fd == NULL) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Cannot open mime types file %s: %s\n", mime_path, strerror(errno));
 		goto end;
 	}
 
@@ -1309,6 +1315,10 @@ static void load_mime_types(void)
 
 	}
 
+	if (ferror(fd)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Error reading mime types file %s\n", mime_path);
+	}
+
 	switch_safe_free(line_buf);
 	fclose(fd);
 
@@ -1317,6 +1327,16 @@ static void load_mime_types(void)
 	switch_safe_free(mime_path);
 
 }
+
+#ifdef HAVE_SETRLIMIT
+/* Called from main() before logging is up, so failures go to stderr. */
+static void setrlimit_checked(int resource, const char *name, const struct rlimit *rlp)
+{
+	if (setrlimit(resource, rlp) != 0) {
+		fprintf(stderr, "WARNING: Cannot set %s limit: %s\n", name, strerror(errno));
+	}
+}
+#endif
 
 SWITCH_DECLARE(void) switch_core_setrlimits(void)
 {
@@ -1334,30 +1354,30 @@ SWITCH_DECLARE(void) switch_core_setrlimits(void)
 	memset(&rlp, 0, sizeof(rlp));
 	rlp.rlim_cur = SWITCH_THREAD_STACKSIZE;
 	rlp.rlim_max = SWITCH_SYSTEM_THREAD_STACKSIZE;
-	setrlimit(RLIMIT_STACK, &rlp);
+	setrlimit_checked(RLIMIT_STACK, "RLIMIT_STACK", &rlp);
 #endif
 
 	memset(&rlp, 0, sizeof(rlp));
 	rlp.rlim_cur = 999999;
 	rlp.rlim_max = 999999;
-	setrlimit(RLIMIT_NOFILE, &rlp);
+	setrlimit_checked(RLIMIT_NOFILE, "RLIMIT_NOFILE", &rlp);
 
 	memset(&rlp, 0, sizeof(rlp));
 	rlp.rlim_cur = RLIM_INFINITY;
 	rlp.rlim_max = RLIM_INFINITY;
 
-	setrlimit(RLIMIT_CPU, &rlp);
-	setrlimit(RLIMIT_DATA, &rlp);
-	setrlimit(RLIMIT_FSIZE, &rlp);
+	setrlimit_checked(RLIMIT_CPU, "RLIMIT_CPU", &rlp);
+	setrlimit_checked(RLIMIT_DATA, "RLIMIT_DATA", &rlp);
+	setrlimit_checked(RLIMIT_FSIZE, "RLIMIT_FSIZE", &rlp);
 #ifdef RLIMIT_NPROC
-	setrlimit(RLIMIT_NPROC, &rlp);
+	setrlimit_checked(RLIMIT_NPROC, "RLIMIT_NPROC", &rlp);
 #endif
 #ifdef RLIMIT_RTPRIO
-	setrlimit(RLIMIT_RTPRIO, &rlp);
+	setrlimit_checked(RLIMIT_RTPRIO, "RLIMIT_RTPRIO", &rlp);
 #endif
 
 #if !defined(__OpenBSD__) && !defined(__NetBSD__)
-	setrlimit(RLIMIT_AS, &rlp);
+	setrlimit_checked(RLIMIT_AS, "RLIMIT_AS", &rlp);
 #endif
 #endif
 	return;
@@ -2107,7 +2127,9 @@ static void switch_load_core_config(const char *file)
 					memset(&rlp, 0, sizeof(rlp));
 					rlp.rlim_cur = RLIM_INFINITY;
 					rlp.rlim_max = RLIM_INFINITY;
-					setrlimit(RLIMIT_CORE, &rlp);
+					if (setrlimit(RLIMIT_CORE, &rlp) != 0) {
+						switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "dump-cores: cannot set core size limit: %s\n", strerror(errno));
+					}
 #endif
 				} else if (!strcasecmp(var, "debug-level")) {
 					int tmp = atoi(val);
@@ -3072,7 +3094,10 @@ SWITCH_DECLARE(switch_status_t) switch_core_destroy(void)
 	switch_core_memory_stop();
 
 	if (runtime.console && runtime.console != stdout && runtime.console != stderr) {
-		fclose(runtime.console);
+		if (fclose(runtime.console) != 0) {
+			/* logging is already shut down here */
+			fprintf(stderr, "Error closing console log: %s\n", strerror(errno));
+		}
 		runtime.console = NULL;
 	}
 
@@ -3160,27 +3185,32 @@ static void *SWITCH_THREAD_FUNC system_thread(switch_thread_t *thread, void *obj
 #if defined(HAVE_SETRLIMIT) && !defined(__FreeBSD__)
 	struct rlimit rlim;
 	struct rlimit rlim_save;
-
-	memset(&rlim, 0, sizeof(rlim));
-	getrlimit(RLIMIT_STACK, &rlim);
+	int have_rlim = 0;
 
 	memset(&rlim_save, 0, sizeof(rlim_save));
-	getrlimit(RLIMIT_STACK, &rlim_save);
-
-	rlim.rlim_cur = rlim.rlim_max;
-	if (setrlimit(RLIMIT_STACK, &rlim) < 0) {
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Setting stack size failed! (%s)\n", strerror(errno));
+	if (getrlimit(RLIMIT_STACK, &rlim_save) < 0) {
+		/* without the current limit we can neither raise nor restore it safely */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Getting stack size failed! (%s)\n", strerror(errno));
+	} else {
+		have_rlim = 1;
+		rlim = rlim_save;
+		rlim.rlim_cur = rlim.rlim_max;
+		if (setrlimit(RLIMIT_STACK, &rlim) < 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Setting stack size failed! (%s)\n", strerror(errno));
+		}
 	}
 #endif
 
 	if (sth->fds) {
-		dup2(sth->fds[1], STDOUT_FILENO);
+		if (dup2(sth->fds[1], STDOUT_FILENO) < 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Redirecting stdout for [%s] failed! (%s)\n", sth->cmd, strerror(errno));
+		}
 	}
 
 	sth->ret = system(sth->cmd);
 
 #if defined(HAVE_SETRLIMIT) && !defined(__FreeBSD__)
-	if (setrlimit(RLIMIT_STACK, &rlim_save) < 0) {
+	if (have_rlim && setrlimit(RLIMIT_STACK, &rlim_save) < 0) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Setting stack size failed! (%s)\n", strerror(errno));
 	}
 #endif
@@ -3307,16 +3337,29 @@ static int switch_system_fork(const char *cmd, switch_bool_t wait)
 	char *dcmd = strdup(cmd);
 #if defined(HAVE_SETRLIMIT) && !defined(__FreeBSD__)
 	struct rlimit rlim;
-	struct rlimit rlim_save;
 #endif
+
+	if (!dcmd) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Memory Error!\n");
+		return 1;
+	}
 
 	switch_core_set_signal_handlers();
 
 	pid = switch_fork();
 
-	if (pid) {
+	if (pid < 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Cannot fork to run [%s]: %s\n", dcmd, strerror(errno));
+		free(dcmd);
+		return 1;
+	} else if (pid) {
 		if (wait) {
-			waitpid(pid, NULL, 0);
+			while (waitpid(pid, NULL, 0) < 0) {
+				if (errno != EINTR) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "waitpid(%d) failed: %s\n", pid, strerror(errno));
+					break;
+				}
+			}
 		}
 		free(dcmd);
 	} else {
@@ -3324,14 +3367,13 @@ static int switch_system_fork(const char *cmd, switch_bool_t wait)
 
 #if defined(HAVE_SETRLIMIT) && !defined(__FreeBSD__)
 		memset(&rlim, 0, sizeof(rlim));
-		getrlimit(RLIMIT_STACK, &rlim);
-
-		memset(&rlim_save, 0, sizeof(rlim_save));
-		getrlimit(RLIMIT_STACK, &rlim_save);
-
-		rlim.rlim_cur = rlim.rlim_max;
-		if (setrlimit(RLIMIT_STACK, &rlim) < 0) {
-			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Setting stack size failed! (%s)\n", strerror(errno));
+		if (getrlimit(RLIMIT_STACK, &rlim) < 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Getting stack size failed! (%s)\n", strerror(errno));
+		} else {
+			rlim.rlim_cur = rlim.rlim_max;
+			if (setrlimit(RLIMIT_STACK, &rlim) < 0) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Setting stack size failed! (%s)\n", strerror(errno));
+			}
 		}
 #endif
 
@@ -3385,6 +3427,7 @@ SWITCH_DECLARE(int) switch_stream_spawn(const char *cmd, switch_bool_t shell, sw
 	return 1;
 #else
 	int status = 0;
+	int err;
 	char buffer[1024];
 	pid_t pid;
 	char *pdata = NULL, *argv[64];
@@ -3442,24 +3485,55 @@ SWITCH_DECLARE(int) switch_stream_spawn(const char *cmd, switch_bool_t shell, sw
 	}
 
 	memset(attr, 0, sizeof(posix_spawnattr_t));
-	posix_spawnattr_init(attr);
-	posix_spawnattr_setflags(attr, POSIX_SPAWN_USEVFORK);
-
-	posix_spawn_file_actions_init(&action);
-
-	if (stream) {
-		posix_spawn_file_actions_addclose(&action, cout_pipe[0]);
-		posix_spawn_file_actions_addclose(&action, cerr_pipe[0]);
-		posix_spawn_file_actions_adddup2(&action, cout_pipe[1], 1);
-		posix_spawn_file_actions_adddup2(&action, cerr_pipe[1], 2);
-
-		posix_spawn_file_actions_addclose(&action, cout_pipe[1]);
-		posix_spawn_file_actions_addclose(&action, cerr_pipe[1]);
+	if ((err = posix_spawnattr_init(attr)) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "posix_spawnattr_init failed (%s): %s\n", strerror(err), cmd);
+		if (stream) {
+			close(cout_pipe[0]), close(cerr_pipe[0]);
+			close(cout_pipe[1]), close(cerr_pipe[1]);
+		}
+		free(attr);
+		switch_safe_free(pdata);
+		return 1;
 	}
 
-	if (posix_spawnp(&pid, argv[0], &action, attr, argv, environ) != 0) {
+	if ((err = posix_spawnattr_setflags(attr, POSIX_SPAWN_USEVFORK)) != 0) {
+		/* not fatal: spawning still works without vfork */
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "posix_spawnattr_setflags failed (%s): %s\n", strerror(err), cmd);
+	}
+
+	if ((err = posix_spawn_file_actions_init(&action)) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "posix_spawn_file_actions_init failed (%s): %s\n", strerror(err), cmd);
+		if (stream) {
+			close(cout_pipe[0]), close(cerr_pipe[0]);
+			close(cout_pipe[1]), close(cerr_pipe[1]);
+		}
+		posix_spawnattr_destroy(attr);
+		free(attr);
+		switch_safe_free(pdata);
+		return 1;
+	}
+
+	if (stream) {
+		if ((err = posix_spawn_file_actions_addclose(&action, cout_pipe[0])) != 0 ||
+			(err = posix_spawn_file_actions_addclose(&action, cerr_pipe[0])) != 0 ||
+			(err = posix_spawn_file_actions_adddup2(&action, cout_pipe[1], 1)) != 0 ||
+			(err = posix_spawn_file_actions_adddup2(&action, cerr_pipe[1], 2)) != 0 ||
+			(err = posix_spawn_file_actions_addclose(&action, cout_pipe[1])) != 0 ||
+			(err = posix_spawn_file_actions_addclose(&action, cerr_pipe[1])) != 0) {
+			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "posix_spawn file actions failed (%s): %s\n", strerror(err), cmd);
+			close(cout_pipe[0]), close(cerr_pipe[0]);
+			close(cout_pipe[1]), close(cerr_pipe[1]);
+			posix_spawnattr_destroy(attr);
+			free(attr);
+			posix_spawn_file_actions_destroy(&action);
+			switch_safe_free(pdata);
+			return 1;
+		}
+	}
+
+	if ((err = posix_spawnp(&pid, argv[0], &action, attr, argv, environ)) != 0) {
 		status = 1;
-		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Failed to execute posix_spawnp: %s\n", cmd);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Failed to execute posix_spawnp (%s): %s\n", strerror(err), cmd);
 		if (stream) {
 			close(cout_pipe[0]), close(cerr_pipe[0]);
 			close(cout_pipe[1]), close(cerr_pipe[1]);
@@ -3482,11 +3556,25 @@ SWITCH_DECLARE(int) switch_stream_spawn(const char *cmd, switch_bool_t shell, sw
 
 			while (poll(pfds, 2, /*timeout*/-1) > 0) {
 				if (pfds[0].revents & POLLIN) {
-					int bytes_read = read(cout_pipe[0], buffer, sizeof(buffer));
+					ssize_t bytes_read = read(cout_pipe[0], buffer, sizeof(buffer));
+					if (bytes_read < 0 && errno == EINTR) continue;
+					if (bytes_read <= 0) {
+						if (bytes_read < 0) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Reading STDOUT of cmd (%s) failed: %s\n", cmd, strerror(errno));
+						}
+						break;
+					}
 					stream->raw_write_function(stream, (unsigned char *)buffer, bytes_read);
 				} else if (pfds[1].revents & POLLIN) {
-					int bytes_read = read(cerr_pipe[0], buffer, sizeof(buffer));
-					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "STDERR of cmd (%s): %.*s\n", cmd, bytes_read, buffer);
+					ssize_t bytes_read = read(cerr_pipe[0], buffer, sizeof(buffer));
+					if (bytes_read < 0 && errno == EINTR) continue;
+					if (bytes_read <= 0) {
+						if (bytes_read < 0) {
+							switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Reading STDERR of cmd (%s) failed: %s\n", cmd, strerror(errno));
+						}
+						break;
+					}
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "STDERR of cmd (%s): %.*s\n", cmd, (int) bytes_read, buffer);
 				} else {
 					break; /* nothing left to read */
 				}
@@ -3496,8 +3584,12 @@ SWITCH_DECLARE(int) switch_stream_spawn(const char *cmd, switch_bool_t shell, sw
 		}
 
 		if (wait) {
-			if (waitpid(pid, &status, 0) != pid) {
-				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "waitpid failed: %s\n", cmd);
+			pid_t r;
+
+			while ((r = waitpid(pid, &status, 0)) < 0 && errno == EINTR);
+
+			if (r != pid) {
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "waitpid failed (%s): %s\n", strerror(errno), cmd);
 			} else if (status != 0) {
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Exit status (%d): %s\n", status, cmd);
 			}
@@ -3524,7 +3616,10 @@ SWITCH_DECLARE(switch_status_t) switch_core_get_stacksizes(switch_size_t *cur, s
 	struct rlimit rlp;
 
 	memset(&rlp, 0, sizeof(rlp));
-	getrlimit(RLIMIT_STACK, &rlp);
+	if (getrlimit(RLIMIT_STACK, &rlp) != 0) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Getting stack size failed! (%s)\n", strerror(errno));
+		return SWITCH_STATUS_FALSE;
+	}
 
 	*cur = rlp.rlim_cur;
 	*max = rlp.rlim_max;

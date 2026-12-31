@@ -114,12 +114,15 @@ static int read_cpu_stats(switch_profile_timer_t *p,
 	if (!p->initd) {
 		p->procfd = open(procfile, O_RDONLY, 0);
 		if(p->procfd == -1) {
+			myerrno = errno; /* was reported as strerror(0) before */
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Failed to open CPU statistics file %s: %s\n", procfile, strerror(myerrno));
 			return -1;
 		}
 		p->initd = 1;
-	} else {
-		lseek(p->procfd, 0L, SEEK_SET);
+	} else if (lseek(p->procfd, 0L, SEEK_SET) == (off_t) -1) {
+		myerrno = errno;
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT, "Failed to rewind CPU statistics file %s: %s\n", procfile, strerror(myerrno));
+		return -1;
 	}
 
 	rc = read(p->procfd, statbuff, sizeof(statbuff) - 1);
