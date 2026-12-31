@@ -896,7 +896,17 @@ static switch_status_t switch_opus_decode(switch_codec_t *codec,
 
 
 		opus_decoder_ctl(context->decoder_object, OPUS_GET_LAST_PACKET_DURATION(&last_frame_size));
-		if (last_frame_size) frame_size = last_frame_size;
+		if (last_frame_size) {
+			frame_size = last_frame_size;
+		} else {
+			/* A decoder that has decoded nothing yet (new or reset) has no last packet to size the concealment by,
+			 * and the buffer the core hands over is far longer than one packet: SWITCH_RECOMMENDED_BUFFER_SIZE is
+			 * 85 ms at 48 kHz. Conceal one packet of the codec instead. */
+			int32_t packet_samples = context->dec_frame_size ? (int32_t) context->dec_frame_size :
+				codec->implementation->actual_samples_per_second / 1000 * (codec->implementation->microseconds_per_packet / 1000);
+
+			if (packet_samples > 0 && packet_samples < frame_size) frame_size = packet_samples;
+		}
 
 		if (globals.debug || context->debug) {
 			if (opus_prefs.use_jb_lookahead || context->use_jb_lookahead) {
