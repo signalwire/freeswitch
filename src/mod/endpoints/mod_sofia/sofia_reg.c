@@ -2865,7 +2865,7 @@ void sofia_reg_handle_sip_r_challenge(int status,
 
 	if (session) {
 		switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_MANDATORY_IE_MISSING);
-	} else {
+	} else if (de && de->data && de->data->e_event == nua_r_invite) {
 		nua_cancel(nh, SIPTAG_CONTACT(SIP_NONE), TAG_END());
 	}
 
