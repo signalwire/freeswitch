@@ -67,8 +67,8 @@ RUN [ -d "libilbc" ] || (git clone https://github.com/freeswitch/libilbc.git && 
 RUN [ -d "libsilk" ] || (git clone https://github.com/freeswitch/libsilk.git && \
     cd libsilk && git checkout $LIBSILK_REF)
 
-# Clone spandsp (packages branch)
-RUN [ -d "spandsp" ] || (git clone --branch packages https://github.com/freeswitch/spandsp.git && \
+# Clone spandsp
+RUN [ -d "spandsp" ] || (git clone https://github.com/freeswitch/spandsp.git && \
     cd spandsp && git checkout $SPANDSP_REF)
 
 # Clone sofia-sip

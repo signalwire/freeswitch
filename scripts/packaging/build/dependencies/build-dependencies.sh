@@ -184,7 +184,7 @@ clone_repositories()
 			git clone $FREESWITCH_BASE/libsilk.git
 			;;
 		spandsp)
-			git clone --branch packages $FREESWITCH_BASE/spandsp.git
+			git clone $FREESWITCH_BASE/spandsp.git
 			;;
 		sofia-sip)
 			git clone $FREESWITCH_BASE/sofia-sip.git
