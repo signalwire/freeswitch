@@ -1348,7 +1348,10 @@ void conference_loop_output(conference_member_t *member)
 					  member->conference->timer_name, interval, tsamples, real_read_impl.iananame);
 
 
-	write_frame.data = data = switch_core_session_alloc(member->session, SWITCH_RECOMMENDED_BUFFER_SIZE);
+	if (!member->write_frame_data) {
+		member->write_frame_data = switch_core_session_alloc(member->session, SWITCH_RECOMMENDED_BUFFER_SIZE);
+	}
+	write_frame.data = data = member->write_frame_data;
 	write_frame.buflen = SWITCH_RECOMMENDED_BUFFER_SIZE;
 
 
