@@ -29,6 +29,12 @@
         <!--<param name="sprop-maxcapturerate" value="0"/>-->
 	<!-- Enable automatic bitrate variation during the call based on RTCP feedback -->
 	<!--<param name="adjust-bitrate" value="1"/>-->
+	<!-- Lowest bitrate adjust-bitrate will go down to, in bps. Default 6000. -->
+	<!--<param name="adjust-bitrate-min" value="16000"/>-->
+	<!-- Hint the encoder about the signal: voice, music or auto. Default is left to maxplaybackrate. -->
+	<!--<param name="signal" value="voice"/>-->
+	<!-- Limit the audio bandwidth of the encoder only, without advertising it in the SDP: narrowband, mediumband, wideband, superwideband or fullband -->
+	<!--<param name="max-bandwidth" value="wideband"/>-->
 	<!-- will enforce mono even if the remote party wants stereo. must be used in conjunction with param "max-audio-channels" set to 1 in switch.conf.xml. -->
 		<param name="mono" value="0"/>
     </settings>
