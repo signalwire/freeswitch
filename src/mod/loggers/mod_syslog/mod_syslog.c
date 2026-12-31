@@ -162,9 +162,9 @@ static switch_status_t mod_syslog_logger(const switch_log_node_t *node, switch_l
 	/* don't log blank lines */
 	if (!zstr(node->data) && (strspn(node->data, " \t\r\n") < strlen(node->data)) && !find_unprintable(node->data)) {
 		if (globals.log_uuid && !zstr(node->userdata)) {
-			syslog(syslog_level, "%s %s", node->userdata, node->data);
+			syslog(globals.facility | syslog_level, "%s %s", node->userdata, node->data);
 		} else {
-			syslog(syslog_level, "%s", node->data);
+			syslog(globals.facility | syslog_level, "%s", node->data);
 		}
 	}
 
