@@ -746,7 +746,7 @@ void conference_video_scale_and_patch(mcu_layer_t *layer, switch_image_t *ximg, 
 						crop_x = use_geometry->x;
 					}
 				} else if (screen_aspect <= img_aspect) {
-					crop_x = img->w / 4;
+					crop_x = (img->w - crop_w) / 2;
 				}
 
 				if (can_pan) {
@@ -756,7 +756,7 @@ void conference_video_scale_and_patch(mcu_layer_t *layer, switch_image_t *ximg, 
 						crop_y = use_geometry->y;
 					}
 				} else if (screen_aspect > img_aspect) {
-					crop_y = img->h / 4;
+					crop_y = (img->h - crop_h) / 2;
 				}
 
 				crop_x = switch_round_to_step(crop_x, layer->cam_opts.snap_factor);
