@@ -726,12 +726,13 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 						uint8_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
 						int bytes = read_frame->datalen;
 						uint32_t datalen = 0;
-						uint32_t samples = bytes / 2 / bp->read_demux_frame->channels;
+						uint32_t demux_channels = bp->read_demux_frame->channels ? bp->read_demux_frame->channels : 1;
+						uint32_t samples = bytes / 2 / demux_channels;
 
 						memcpy(data, read_frame->data, read_frame->datalen);
 						datalen = switch_unmerge_sln((int16_t *)data, samples,
 													 bp->read_demux_frame->data, samples,
-													 bp->read_demux_frame->channels) * 2 * bp->read_demux_frame->channels;
+													 demux_channels) * 2 * demux_channels;
 
 						switch_buffer_write(bp->raw_read_buffer, data, datalen);
 					} else {
