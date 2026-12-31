@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<scenario name="Out-of-call requests to the GRUU registered by uac_register_gruu.xml">
+
+  <!-- A message-summary NOTIFY may arrive: answer it. -->
+  <recv request="NOTIFY" optional="true" next="notify">
+  </recv>
+
+  <!-- The MESSAGE comes through the proxy of the Path. Its Request-URI must be the registered
+       contact (the GRUU), and its To the address of record of the user, with no contact parameters. -->
+  <recv request="MESSAGE">
+    <action>
+      <ereg regexp="MESSAGE sip:1003@192\.0\.2\.10:5099;gr=urn:uuid:f81d4fae-7dec-11d0-a765-00a0c91e6bf6 SIP/2\.0" search_in="msg" assign_to="ruri_ok"/>
+      <ereg regexp="sip:1003@[0-9.]+>?[ ]*$" search_in="hdr" header="To:" assign_to="to_ok"/>
+    </action>
+  </recv>
+
+  <nop next="check_to" test="ruri_ok">
+  </nop>
+
+  <nop next="bad">
+  </nop>
+
+  <label id="check_to"/>
+
+  <nop next="good" test="to_ok">
+  </nop>
+
+  <nop next="bad">
+  </nop>
+
+  <label id="good"/>
+
+  <send next="done">
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <label id="bad"/>
+
+  <send next="done">
+    <![CDATA[
+
+      SIP/2.0 400 Bad Request-URI or To
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag01[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <label id="notify"/>
+
+  <send>
+    <![CDATA[
+
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:];tag=[pid]SIPpTag02[call_number]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <label id="done"/>
+
+  <Reference variables="ruri_ok,to_ok"/>
+
+</scenario>
