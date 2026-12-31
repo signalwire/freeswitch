@@ -137,10 +137,9 @@ static switch_status_t shell_stream_file_open(switch_file_handle_t *handle, cons
 				switch_cond_next();
 			}
 
-			wait(&(context->pid));
-
 			goto end;
 		} else {				/*  child */
+			setpgid(0, 0);
 			close(context->fds[0]);
 			dup2(context->fds[1], STDOUT_FILENO);
 			switch_system(context->command, SWITCH_TRUE);
@@ -168,6 +167,31 @@ static switch_status_t shell_stream_file_close(switch_file_handle_t *handle)
 	switch_status_t st;
 
 	context->running = 0;
+
+	if (context->pid > 0) {
+		siginfo_t info;
+		int i;
+
+		memset(&info, 0, sizeof(info));
+
+		if (!waitid(P_PID, context->pid, &info, WEXITED | WNOHANG | WNOWAIT) && !info.si_pid) {
+			kill(-context->pid, SIGTERM);
+
+			for (i = 0; i < 50; i++) {
+				memset(&info, 0, sizeof(info));
+
+				if (waitid(P_PID, context->pid, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid) {
+					break;
+				}
+
+				switch_yield(10000);
+			}
+		}
+
+		kill(-context->pid, SIGKILL);
+		waitpid(context->pid, NULL, 0);
+		context->pid = 0;
+	}
 
 	if (context->fds[0] > -1) {
 		close(context->fds[0]);
