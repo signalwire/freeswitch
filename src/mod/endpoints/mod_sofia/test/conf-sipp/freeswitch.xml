@@ -439,6 +439,39 @@
       </settings>
   </profile>
 
+    <!-- Treats every registration as NAT'd (only loopback is local), with an external SIP IP
+         which is not the directory domain. Used by notify_reverse_auth_nat. -->
+    <profile name="nat">
+      <gateways>
+      </gateways>
+
+      <domains>
+        <domain name="all" alias="false" parse="false"/>
+      </domains>
+
+      <settings>
+        <param name="debug" value="1"/>
+        <param name="shutdown-on-fail" value="true"/>
+        <param name="username" value="FS"/>
+        <param name="user-agent-string" value="Unit Test"/>
+        <param name="sip-trace" value="yes"/>
+        <param name="sip-capture" value="no"/>
+        <param name="sip-port" value="5070"/>
+        <param name="dialplan" value="XML"/>
+        <param name="context" value="default"/>
+        <param name="inbound-codec-prefs" value="PCMU"/>
+        <param name="outbound-codec-prefs" value="PCMU"/>
+        <param name="local-network-acl" value="loopback.auto"/>
+        <param name="manage-presence" value="false"/>
+        <param name="nonce-ttl" value="60"/>
+        <param name="rtp-ip" value="$${local_ip_v4}"/>
+        <param name="sip-ip" value="$${local_ip_v4}"/>
+        <param name="ext-rtp-ip" value="192.0.2.1"/>
+        <param name="ext-sip-ip" value="192.0.2.1"/>
+        <param name="tls" value="false"/>
+      </settings>
+    </profile>
+
 <profile name="external-ipv6">
   <!-- http://wiki.freeswitch.org/wiki/Sofia_Configuration_Files -->
   <!-- This profile is only for outbound registrations to providers -->
@@ -604,6 +637,14 @@
 	<section name="directory" description="User Directory">
 	<domain name="$${local_ip_v4}">
 	<users>
+		<user id="1002">
+			<!-- Registers through the profile nat, and answers a challenge to a NOTIFY sent to it -->
+			<params>
+				<param name="password" value="1234"/>
+				<param name="reverse-auth-user" value="1002"/>
+				<param name="reverse-auth-pass" value="1234"/>
+			</params>
+		</user>
 		<user id="1001">
 			<params>
 				<param name="password" value="$${default_password}"/>

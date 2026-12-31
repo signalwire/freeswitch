@@ -167,6 +167,38 @@ static void kill_sipp(void)
 	switch_sleep(1000 * 1000);
 }
 
+typedef struct {
+	char *cmd;
+	int ret;
+} sipp_fg_run_t;
+
+static void *SWITCH_THREAD_FUNC sipp_fg_thread(switch_thread_t *thread, void *obj)
+{
+	sipp_fg_run_t *run = (sipp_fg_run_t *) obj;
+
+	run->ret = switch_system(run->cmd, SWITCH_TRUE);
+
+	return NULL;
+}
+
+/* Run sipp in the foreground on a thread of its own, so the test can act while the scenario runs, and
+   then learn from sipp's exit status whether the scenario passed. */
+static switch_thread_t *start_sipp_fg(sipp_fg_run_t *run, switch_memory_pool_t *pool, const char *ip, int remote_port, int listen_port,
+									  const char *dialed_number, const char *scenario_uac, const char *auth_password)
+{
+	switch_threadattr_t *thd_attr = NULL;
+	switch_thread_t *thread = NULL;
+
+	run->ret = -1;
+	run->cmd = switch_core_sprintf(pool, "sipp %s:%d -nr -p %d -m 1 -s %s -recv_timeout 10000 -timeout 20s -sf %s -au %s -ap %s > /dev/null 2>&1",
+								   ip, remote_port, listen_port, dialed_number, scenario_uac, dialed_number, auth_password);
+	printf("%s\n", run->cmd);
+	switch_threadattr_create(&thd_attr, pool);
+	switch_thread_create(&thread, thd_attr, sipp_fg_thread, run, pool);
+
+	return thread;
+}
+
 static void show_event(switch_event_t *event) {
 	char *str;
 	/*print the event*/
@@ -696,6 +728,45 @@ skiptest:
 				/* sipp should timeout, attempt kill, just in case.*/
 				kill_sipp();
 			}
+		}
+		FST_TEST_END()
+
+		FST_TEST_BEGIN(notify_reverse_auth_nat)
+		{
+			const char *local_ip_v4 = switch_core_get_variable("local_ip_v4");
+			switch_stream_handle_t stream = { 0 };
+			switch_thread_t *thread;
+			switch_status_t retval;
+			sipp_fg_run_t run;
+			char *arg;
+			int registered = 0;
+			int i;
+
+			/* The profile "nat" sees every registration as NAT'd, and has an external SIP IP which is not
+			   the domain. sipp registers 1002, challenges the check-sync NOTIFY sent to it, and passes only
+			   if the NOTIFY is sent again with the reverse auth credentials of 1002 in the domain. */
+			thread = start_sipp_fg(&run, fst_pool, local_ip_v4, 5070, 6092, "1002", "sipp-scenarios/uac_register_notify_auth.xml", "1234");
+
+			arg = switch_core_sprintf(fst_pool, "nat/1002@%s", local_ip_v4);
+			for (i = 0; i < 50 && !registered; i++) {
+				switch_sleep(100 * 1000);
+				SWITCH_STANDARD_STREAM(stream);
+				switch_api_execute("sofia_contact", arg, NULL, &stream);
+				registered = (stream.data && strncmp((char *) stream.data, "error/", 6) != 0);
+				switch_safe_free(stream.data);
+			}
+			fst_xcheck(registered, "sipp must register 1002 on the profile nat");
+
+			if (registered) {
+				arg = switch_core_sprintf(fst_pool, "profile nat check_sync 1002@%s", local_ip_v4);
+				SWITCH_STANDARD_STREAM(stream);
+				switch_api_execute("sofia", arg, NULL, &stream);
+				switch_safe_free(stream.data);
+			}
+
+			switch_thread_join(&retval, thread);
+			fst_xcheck(run.ret == 0, "the NOTIFY must keep the registered domain in To, and be authenticated with the reverse auth credentials");
+			kill_sipp();
 		}
 		FST_TEST_END()
 
