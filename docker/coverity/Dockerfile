@@ -25,7 +25,7 @@ tar zxvf /coverity_tool.tgz -C /coverity/\n\
 cd /coverity\n\
 mv \$COVERITYFOLDER cov-analysis-linux64\n\
 apt-get update && apt-get -y build-dep freeswitch\n\
-apt-get install -y libv8-6.1-dev\n\
+apt-get install -y libnode-dev\n\
 cd /\n\
 git clone https://github.com/signalwire/freeswitch -b "\$FSBRANCH"\n\
 cd /freeswitch\n\

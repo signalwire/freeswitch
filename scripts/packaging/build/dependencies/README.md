@@ -28,7 +28,7 @@ A convenient script `build-dependencies.sh` is provided to automate the building
 
 - `-h, --help`: Show the help message
 - `-b, --build-number N`: Set build number (default: 42 or env value)
-- `-a, --all`: Build all libraries (this still includes the old `libv8`, which current FreeSWITCH does not use; name the libraries instead to skip it)
+- `-a, --all`: Build all libraries
 - `-s, --setup`: Set up build environment before building
 - `-o, --output DIR`: Set output directory (default: /var/local/deb)
 - `-p, --prefix DIR`: Set source path prefix (default: /usr/src)
@@ -40,12 +40,12 @@ A convenient script `build-dependencies.sh` is provided to automate the building
 
 Set up environment, clone repositories, and build all the dependencies listed above:
 ```bash
-./build-dependencies.sh --build-number 123 --setup --repo --clone libbroadvoice libilbc libsilk spandsp sofia-sip libks signalwire-c
+./build-dependencies.sh --build-number 123 --setup --all --repo --clone
 ```
 
 The same build, cloning the repositories with HTTPS instead of SSH:
 ```bash
-./build-dependencies.sh --build-number 123 --setup --repo --clone --git-https libbroadvoice libilbc libsilk spandsp sofia-sip libks signalwire-c
+./build-dependencies.sh --build-number 123 --setup --all --repo --clone --git-https
 ```
 
 Build specific libraries with full automation:

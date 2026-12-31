@@ -9,7 +9,6 @@
 #   SOFIASIP_REF - Git ref for sofia-sip (default: HEAD)
 #   LIBKS_REF - Git ref for libks (default: HEAD)
 #   SIGNALWIRE_C_REF - Git ref for signalwire-c (default: HEAD)
-#   LIBV8_PACKAGING_REF - Git ref for libv8-packaging (default: HEAD)
 #
 # Build the image:
 #   docker build -t fs-debian-package-builder -f docker/build/debs-from-source.Dockerfile .
@@ -44,7 +43,6 @@ ARG SPANDSP_REF=HEAD
 ARG SOFIASIP_REF=HEAD
 ARG LIBKS_REF=HEAD
 ARG SIGNALWIRE_C_REF=HEAD
-ARG LIBV8_PACKAGING_REF=HEAD
 
 # Install minimal requirements
 RUN apt-get update && apt-get install -y \
@@ -84,10 +82,6 @@ RUN [ -d "libks" ] || (git clone https://github.com/signalwire/libks.git && \
 # Clone signalwire-c
 RUN [ -d "signalwire-c" ] || (git clone https://github.com/signalwire/signalwire-c.git && \
     cd signalwire-c && git checkout $SIGNALWIRE_C_REF)
-
-# Clone libv8-packaging
-RUN [ -d "libv8-packaging" ] || (git clone https://github.com/freeswitch/libv8-packaging.git && \
-    cd libv8-packaging && git checkout $LIBV8_PACKAGING_REF)
 
 # Copy the build dependencies script
 COPY scripts/packaging/build/dependencies/build-dependencies.sh /usr/local/bin/build-dependencies.sh

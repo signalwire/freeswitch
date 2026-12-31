@@ -45,23 +45,7 @@ function show_usage()
 	echo "  sofia-sip"
 	echo "  libks"
 	echo "  signalwire-c"
-	echo "  libv8-packaging (or libv8)"
 	echo ""
-}
-
-# Normalize library names, replacing aliases with their canonical names
-function normalize_library_name()
-{
-	local lib_name=$1
-
-	case $lib_name in
-		libv8)
-			echo "libv8-packaging"
-			;;
-		*)
-			echo "$lib_name"
-			;;
-	esac
 }
 
 # Parse command line arguments and set corresponding variables
@@ -106,8 +90,7 @@ function parse_arguments()
 				shift
 				;;
 			*)
-				local normalized_name=$(normalize_library_name "$1")
-				LIBRARIES+=("$normalized_name")
+				LIBRARIES+=("$1")
 				shift
 				;;
 		esac
@@ -128,7 +111,7 @@ function validate_arguments()
 	fi
 
 	if [ "$BUILD_ALL" == "true" ]; then
-		LIBRARIES=("libbroadvoice" "libilbc" "libsilk" "spandsp" "sofia-sip" "libks" "signalwire-c" "libv8-packaging")
+		LIBRARIES=("libbroadvoice" "libilbc" "libsilk" "spandsp" "sofia-sip" "libks" "signalwire-c")
 	fi
 }
 
@@ -147,8 +130,6 @@ function setup_build_environment()
 {
 	export DEBIAN_FRONTEND=noninteractive
 
-	local tmp_dir="${TMPDIR:-/tmp}"
-
 	echo "Setting up build environment..."
 	apt-get update \
 		&& apt-get -y upgrade \
@@ -164,27 +145,6 @@ function setup_build_environment()
 	if ! git config --global --get-all safe.directory | grep -q '\*'; then
 		echo "Setting git safe.directory configuration..."
 		git config --global --add safe.directory '*'
-	fi
-
-	if [[ " ${LIBRARIES[@]} " =~ " libv8-packaging " ]] || [ "$BUILD_ALL" == "true" ]; then
-		echo "libv8 is in the build list, checking for dependencies..."
-
-		if [ ! -d "$SOURCE_PREFIX/libv8-packaging" ] && [ "$CLONE_REPOS" == "true" ]; then
-			echo "Cloning libv8-packaging repository..."
-			clone_repositories "libv8-packaging"
-		fi
-
-		if [ -d "$SOURCE_PREFIX/libv8-packaging" ] && [ -f "$SOURCE_PREFIX/libv8-packaging/build.sh" ]; then
-			echo "Installing dependencies for libv8..."
-			(cd "$SOURCE_PREFIX/libv8-packaging" && ./build.sh --install-deps)
-
-			echo "Setting up Python environment for libv8..."
-			(cd "$SOURCE_PREFIX/libv8-packaging" && ./build.sh --setup-pyenv)
-			touch "${tmp_dir}/libv8_pyenv_setup_complete"
-		else
-			echo "Warning: libv8-packaging directory not found. Clone the repository first to install its dependencies."
-			echo "You can use the --clone flag or run the script with -c libv8-packaging first."
-		fi
 	fi
 }
 
@@ -234,9 +194,6 @@ clone_repositories()
 			;;
 		signalwire-c)
 			git clone $SIGNALWIRE_BASE/signalwire-c.git
-			;;
-		libv8-packaging)
-			git clone $FREESWITCH_BASE/libv8-packaging.git
 			;;
 		*)
 			echo "Error: Unknown library for cloning '$lib_name'"
@@ -343,25 +300,6 @@ build_cmake_library()
 	echo "=== Completed building $lib_name ==="
 }
 
-# Build libv8 using its own build script
-build_libv8()
-{
-	local original_dir=$(pwd)
-	local tmp_dir="${TMPDIR:-/tmp}"
-	local pyenv_marker_file="${tmp_dir}/libv8_pyenv_setup_complete"
-
-	echo "=== Building libv8 ==="
-
-	cd "$SOURCE_PREFIX/libv8-packaging/"
-
-	echo "Building libv8 with build number $BUILD_NUMBER, output to $OUTPUT_DIR..."
-	./build.sh --build-number "$BUILD_NUMBER" --output-dir "$OUTPUT_DIR"
-
-	cd "$original_dir"
-
-	echo "=== Completed building libv8-packaging ==="
-}
-
 # Process dependencies and ensure they're built in the correct order
 function process_dependencies()
 {
@@ -404,9 +342,6 @@ function build_all_libraries()
 			signalwire-c)
 				setup_local_repository
 				build_cmake_library "$lib" "libks2"
-				;;
-			libv8-packaging)
-				build_libv8
 				;;
 			*)
 				echo "Error: Unknown library '$lib'"
