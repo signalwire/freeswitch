@@ -1,25 +1,24 @@
 # Building FreeSWITCH packages using `FSDEB`
 ## Install build dependencies first
 In order to build FreeSWITCH packages first you need to install build dependencies. There are two ways:
-* [From our FreeSWITCH Debian repository](#install-build-dependencies-from-repo) (using [FSGET](/scripts/packaging) for example) - the simplest way
-* [Manually compile the build dependencies](#manually-compile-build-dependencies)
-
-<a name="install-build-dependencies-from-repo"></a>
-### Configuring FreeSWITCH Debian repo (for dependencies)
-Since we are building a FreeSWITCH release let's configure FreeSWITCH Community Release Debian repo.
-We recommend using [FSGET](/scripts/packaging).
-
-Replace `<PAT or API token>` with your `SignalWire Personal Access Token (PAT)`
-[HOWTO Create a SignalWire Personal Access Token](https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Installation/how-to-create-a-personal-access-token/how-to-create-a-personal-access-token)
-```bash
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token>
-```
-Configuring the repo is enough. Dependencies will be installed during the FreeSWITCH building process.
+* [Compile the build dependencies](#manually-compile-build-dependencies) - for Open Source FreeSWITCH
+* [From the FreeSWITCH Enterprise Debian repository](#install-build-dependencies-from-repo) - for FreeSWITCH Enterprise customers
 
 <a name="manually-compile-build-dependencies"></a>
-### Manually compile the build dependencies
-Just follow this [Dependency Building Guide](dependencies/README.md) without the need to set up the FreeSWITCH Debian repo.</br>
-Although we recommend using the FreeSWITCH Debian repo as all the dependencies are already prebuilt for you.
+### Compile the build dependencies
+From a checkout of the `master` branch, build all the dependencies and register them as a local APT repository:
+```bash
+scripts/packaging/build/dependencies/build-dependencies.sh --setup --all --repo --clone --git-https
+```
+See the [Dependency Building Guide](dependencies/README.md) for the other options and for building a single library.
+
+<a name="install-build-dependencies-from-repo"></a>
+### Install the build dependencies from the FreeSWITCH Enterprise repository
+FreeSWITCH Enterprise customers can configure the Enterprise Debian repository with [FSGET](/scripts/packaging), using the `API Token` issued with their subscription:
+```bash
+curl -sSL https://freeswitch.org/fsget | bash -s <API token>
+```
+Configuring the repo is enough. Dependencies will be installed during the FreeSWITCH building process.
 
 > Note: There is a possibility to use pre-created [Dockerfile(s)](/docker/build) for building images, see comments inside each Dockerfile.
 
