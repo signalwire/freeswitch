@@ -76,7 +76,6 @@ struct sniff_ip {
 #define IP_HL(ip)		(((ip)->ip_vhl) & 0x0f)
 
 /* switch_rtp.c - calc_local_lsr_now()  */
-#if 0
 static inline uint32_t test_calc_local_lsr_now(switch_time_t now, uint32_t past /*milliseconds*/) 
 {
 //	switch_time_t now;
@@ -112,7 +111,7 @@ static void test_prepare_rtcp(void *rtcp_packet, float est_last, uint32_t rtt, u
 	sec = (uint32_t)(now/1000000);        /* convert to seconds     */
 	ntp_sec = sec+NTP_TIME_OFFSET;  /* convert to NTP seconds */
 	ntp_msw = htonl(ntp_sec);   /* store result in "most significant word" */
-	ntp_usec = (uint32_t)(now - (sec*1000000)); /* remove seconds to keep only the microseconds */
+	ntp_usec = (uint32_t)(now - ((switch_time_t) sec * 1000000)); /* remove seconds to keep only the microseconds */
 	ntp_lsw = htonl((u_long)(ntp_usec*(double)(((uint64_t)1)<<32)*1.0e-6)); 
 
 	/* === */
@@ -136,7 +135,6 @@ static void test_prepare_rtcp(void *rtcp_packet, float est_last, uint32_t rtt, u
 	ptr_loss = (uint8_t *)rtcp_sr_trigger + 32;
 	*ptr_loss  = loss;
 }
-#endif
 
 static switch_status_t rtp_test_start_call(switch_core_session_t **psession)
 {
@@ -281,7 +279,9 @@ static void event_handler(switch_event_t *event)
 	const char *new_ev = switch_event_get_header(event, "Event-Name");
 
 	if (new_ev && !strcmp(new_ev, "CHANNEL_HANGUP")) {
-		if (!strcmp(switch_event_get_header(event, "Hangup-Cause"), "MEDIA_TIMEOUT")) {
+		const char *cause = switch_event_get_header(event, "Hangup-Cause");
+
+		if (cause && !strcmp(cause, "MEDIA_TIMEOUT")) {
 			got_media_timeout = 1;
 		}
 	}
@@ -304,7 +304,7 @@ FST_TEARDOWN_BEGIN()
 {
 }
 FST_TEARDOWN_END()
-#if 0
+
 	FST_TEST_BEGIN(test_rtp_stall_with_rtcp_muxed_with_timer)
 	{
 		switch_core_session_t *session = NULL;
@@ -338,7 +338,7 @@ FST_TEARDOWN_END()
 		fst_requires(status == SWITCH_STATUS_SUCCESS);
 		fst_requires(session);
 
-		pcap = pcap_open_offline_with_tstamp_precision("pcap/milliwatt.long.pcmu.rtp.pcap", PCAP_TSTAMP_PRECISION_MICRO, errbuf);
+		pcap = pcap_open_offline_with_tstamp_precision("pcap/milliwatt.pcmu.rtp.pcap", PCAP_TSTAMP_PRECISION_MICRO, errbuf);
 		fst_requires(pcap);
 
 		switch_core_media_set_rtp_flag(session, SWITCH_MEDIA_TYPE_AUDIO, SWITCH_RTP_FLAG_ENABLE_RTCP);
@@ -361,11 +361,11 @@ FST_TEARDOWN_END()
 
 		while ((packet = pcap_next(pcap, &pcap_header))) {
 			/*assume only UDP/RTP packets in the pcap*/
-			uint32_t rcvd_datalen = pcap_header.caplen;
+			uint32_t rcvd_datalen = sizeof(rpacket);
 			size_t len;
 			switch_size_t tmp_len;
 
-			int diff_us = (pcap_header.ts.tv_sec-prev_ts.tv_sec)*1000000+(pcap_header.ts.tv_usec-prev_ts.tv_usec);
+			int diff_us = prev_ts.tv_sec ? (pcap_header.ts.tv_sec-prev_ts.tv_sec)*1000000+(pcap_header.ts.tv_usec-prev_ts.tv_usec) : 0;
 
 			if (diff_us > 0) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "SENT pkt diff: %d us\n", diff_us);
@@ -398,14 +398,9 @@ FST_TEARDOWN_END()
 
 				plen = sizeof(rtcp_sr_trigger);
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_INFO, "Sent RTCP. Packet size = [%u]\n", plen);
+				/* muxed RTCP is consumed inside switch_rtp_read(); one read lets it be processed */
+				rcvd_datalen = sizeof(rpacket);
 				status = switch_rtp_read(rtp_session, (void *)rpacket, &rcvd_datalen, &pt, &frameflags, io_flags);
-				if (pt == SWITCH_RTP_CNG_PAYLOAD /*timeout*/) { 
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "read CNG/RTCP, skip\n");
-					while (1) {
-						status = switch_rtp_read(rtp_session, (void *)&rpacket, &rcvd_datalen, &pt, &frameflags, io_flags);
-						if (frameflags || SFF_RTCP) break;
-					}
-				}
 				fst_requires(status == SWITCH_STATUS_SUCCESS);
 			}
 
@@ -419,6 +414,7 @@ FST_TEARDOWN_END()
 				}
 			}
 
+			rcvd_datalen = sizeof(rpacket);
 			status = switch_rtp_read(rtp_session, (void *)&rpacket, &rcvd_datalen, &pt, &frameflags, io_flags);
 			if (pt == SWITCH_RTP_CNG_PAYLOAD /*timeout*/) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "read CNG, skip\n");
@@ -437,23 +433,17 @@ FST_TEARDOWN_END()
 			fst_requires(rcvd_datalen == plen - SWITCH_RTP_HEADER_LEN);
 		}
 
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "RECV total delay: %lu\n", rough_add); /*around 17092408 us*/
-		switch_yield(1000 * 1000);
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "RECV total delay: %lu\n", (unsigned long)rough_add);
 
 		if (write_frame) switch_frame_free(&write_frame);
-
-		switch_rtp_destroy(&rtp_session);
 
 		rtp_test_end_call(&session);
 
 		switch_socket_close(sock_rtp);
 
 		pcap_close(pcap);
-
-		switch_yield(1000 * 1000);
 	}
 	FST_TEST_END()
-#endif
 
 	FST_TEST_BEGIN(test_rtcp_nack_oversized_length)
 	{
@@ -566,6 +556,8 @@ nack_oob_cleanup:
 		switch_sockaddr_t *sock_addr = NULL;
 		const char *str_err;
 
+		got_media_timeout = 0;
+
 		status = rtp_test_start_call(&session);
 		fst_requires(status == SWITCH_STATUS_SUCCESS);
 		fst_requires(session);
@@ -595,9 +587,9 @@ nack_oob_cleanup:
 		switch_rtp_reset(rtp_session);
 
 		/* send 3 packets then wait and expect RTP timeout */
-		while ((packet = pcap_next(pcap, &pcap_header)) && x < 3) {
+		while (x < 3 && (packet = pcap_next(pcap, &pcap_header))) {
 			/*assume only UDP/RTP packets in the pcap*/
-			uint32_t rcvd_datalen = pcap_header.caplen;
+			uint32_t rcvd_datalen = sizeof(rpacket);
 			size_t len;
 			switch_size_t tmp_len;
 
@@ -644,8 +636,8 @@ nack_oob_cleanup:
 		}
 
 		x = 150; /* 3 seconds max */
-		while (x || !got_media_timeout) {
-			uint32_t rcvd_datalen; 
+		while (x > 0 && !got_media_timeout) {
+			uint32_t rcvd_datalen = sizeof(rpacket);
 			status = switch_rtp_read(rtp_session, (void *)&rpacket, &rcvd_datalen, &pt, &frameflags, io_flags);
 			if (pt == SWITCH_RTP_CNG_PAYLOAD /*timeout*/) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "read CNG, skip\n");
@@ -655,9 +647,9 @@ nack_oob_cleanup:
 			x--;
 		}
 
-		if (write_frame) switch_frame_free(&write_frame);
+		switch_event_unbind_callback(event_handler);
 
-		switch_rtp_destroy(&rtp_session);
+		if (write_frame) switch_frame_free(&write_frame);
 
 		rtp_test_end_call(&session);
 
