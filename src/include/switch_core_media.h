@@ -403,6 +403,23 @@ typedef struct switch_rtp_engine_s switch_rtp_engine_t;
 SWITCH_DECLARE(switch_rtp_engine_t *) switch_core_media_get_engine(switch_core_session_t *session, int media_type);
 SWITCH_DECLARE(switch_codec_t*) switch_core_media_get_codec(switch_core_session_t *session, switch_media_type_t type);
 
+typedef struct switch_media_repacker_s switch_media_repacker_t;
+
+SWITCH_DECLARE(const switch_codec_implementation_t *) switch_core_media_find_ptime_impl(const switch_codec_implementation_t *imp,
+																					   uint32_t ptime_ms, uint32_t maxptime_ms);
+SWITCH_DECLARE(uint32_t) switch_core_media_repack_unit_size(const switch_codec_implementation_t *in, const switch_codec_implementation_t *out);
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_create(switch_media_repacker_t **repackerp,
+															 const switch_codec_implementation_t *in,
+															 const switch_codec_implementation_t *out);
+SWITCH_DECLARE(void) switch_media_repacker_destroy(switch_media_repacker_t **repackerp);
+SWITCH_DECLARE(void) switch_media_repacker_reset(switch_media_repacker_t *repacker);
+SWITCH_DECLARE(switch_bool_t) switch_media_repacker_matches(switch_media_repacker_t *repacker,
+															const switch_codec_implementation_t *in,
+															const switch_codec_implementation_t *out);
+SWITCH_DECLARE(uint32_t) switch_media_repacker_unit_size(switch_media_repacker_t *repacker);
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_feed(switch_media_repacker_t *repacker, const void *data, uint32_t datalen);
+SWITCH_DECLARE(switch_status_t) switch_media_repacker_read(switch_media_repacker_t *repacker, void *data, uint32_t *datalen);
+
 SWITCH_END_EXTERN_C
 #endif
 /* For Emacs:

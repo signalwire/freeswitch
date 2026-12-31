@@ -46,6 +46,7 @@ switch_jitter_buffer
 test_sofia
 switch_core_asr
 switch_core_media
+switch_core_media_ptime
 switch_sip
 switch_rtp_pcap
 test_tts_format
