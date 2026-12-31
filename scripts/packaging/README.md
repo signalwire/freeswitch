@@ -1,4 +1,6 @@
-# Installing FreeSWITCH using FSGET
+# Installing FreeSWITCH Enterprise using FSGET
+
+Pre-built packages are provided for FreeSWITCH Enterprise only. To install Open Source FreeSWITCH, [build it from source](https://developer.signalwire.com/freeswitch/foundations/getting-started/#building-from-source) or [build your own Debian packages](/scripts/packaging/build).
 
 ## Prerequisites
 
@@ -11,31 +13,25 @@ apt update && apt install -y curl
 
 ### Authentication required
 
-A `SignalWire Personal Access Token` (PAT) or an `API Token` (for enterprise customers) is required to access FreeSWITCH install packages.
+An `API Token` is required to access the FreeSWITCH install packages. It is issued with a FreeSWITCH Enterprise subscription.
 
-[HOWTO Create a SignalWire Personal Access Token](https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Installation/how-to-create-a-personal-access-token/how-to-create-a-personal-access-token)
-
-[Upgrade to FreeSWITCH Advantage](https://signalwire.com/products/freeswitch-enterprise)
+[Get FreeSWITCH Enterprise](https://signalwire.com/products/freeswitch-enterprise)
 
 ## Configuring FreeSWITCH Debian repository
 ```
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token> [release|prerelease] [install|source|build-dep|showsrc]
+curl -sSL https://freeswitch.org/fsget | bash -s <API token> [release|prerelease] [install|source|build-dep|showsrc]
 ```
 
 Notice that `fsget` accepts arguments:
-- `<PAT or FSA token>` (Optional) - omit if the FreeSWITCH apt repository is already configured (the credentials are already in `/etc/apt/auth.conf`)
+- `<API token>` (Optional) - omit if the FreeSWITCH apt repository is already configured (the credentials are already in `/etc/apt/auth.conf`)
 - `[release|prerelease]` (Optional) - `release` by default, `prerelease` is what you see in the `master` branch
 - `[install|source|build-dep|showsrc]` (Optional) - action to perform after the repository is configured. If missing it will not perform any action after configuring the repository.
 
-`FreeSWITCH Community` or `FreeSWITCH Enterprise` version is installed based on the token provided.
-
-Enterprise customers may install `FreeSWITCH Community` versions by using a `SignalWire Personal Access Token` instead of an `API Token`.
-
 Arguments can be supplied in any order — `fsget` recognises them by pattern. These commands are equivalent:
 ```
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token> release build-dep
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token> build-dep release
-curl -sSL https://freeswitch.org/fsget | bash -s build-dep release <PAT or API token>
+curl -sSL https://freeswitch.org/fsget | bash -s <API token> release build-dep
+curl -sSL https://freeswitch.org/fsget | bash -s <API token> build-dep release
+curl -sSL https://freeswitch.org/fsget | bash -s build-dep release <API token>
 ```
 
 ### Available actions
@@ -53,12 +49,12 @@ Because FreeSWITCH source packages encode the build architecture in the version 
 
 Configure the repository and install FreeSWITCH:
 ```
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token> release install
+curl -sSL https://freeswitch.org/fsget | bash -s <API token> release install
 ```
 
 Configure the prerelease repository and install build dependencies:
 ```
-curl -sSL https://freeswitch.org/fsget | bash -s <PAT or API token> prerelease build-dep
+curl -sSL https://freeswitch.org/fsget | bash -s <API token> prerelease build-dep
 ```
 
 Token already configured — just install build dependencies for the current architecture:

@@ -29,24 +29,18 @@ The main index for documentation is available at:
 
   * https://freeswitch.org/confluence/display/FREESWITCH/Release+Notes
 
-### Install from packages
-
-Step by step tutorials to install FreeSWITCH from packages:
-
-  * [Using FSGET](/scripts/packaging) [<b>Recommended</b>]
-  * [Debian](https://freeswitch.org/confluence/display/FREESWITCH/Debian)
-  * [Raspberry Pi](https://freeswitch.org/confluence/display/FREESWITCH/Raspberry+Pi)
-  * [CentOS 7](https://freeswitch.org/confluence/display/FREESWITCH/CentOS+7+and+RHEL+7)
-
 ### Build from source
 
-Example Dockerfiles to build FreeSWITCH and dependencies from source:
-  * https://github.com/signalwire/freeswitch/tree/master/docker/examples
+Open Source FreeSWITCH is installed by building it from source:
 
-Step by step tutorials to build FreeSWITCH with provided dependency packages:
-  * [Debian](https://freeswitch.org/confluence/display/FREESWITCH/Debian#Debian-buildfromsource) [<b>Recommended</b>]
-  * [Raspberry Pi](https://freeswitch.org/confluence/display/FREESWITCH/Raspberry+Pi)
-  * [CentOS 7](https://freeswitch.org/confluence/display/FREESWITCH/CentOS+7+and+RHEL+7)
+  * [Step by step instructions](https://developer.signalwire.com/freeswitch/foundations/getting-started/#building-from-source) [<b>Recommended</b>]
+  * [Example Dockerfiles](https://github.com/signalwire/freeswitch/tree/master/docker/examples)
+
+### Install FreeSWITCH Enterprise from packages
+
+Pre-built packages are provided for FreeSWITCH Enterprise only:
+
+  * [Using FSGET](/scripts/packaging)
 
 ### How to build Debian packages
 
