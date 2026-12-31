@@ -39,7 +39,7 @@ Assuming you build Debian packages for a FreeSWITCH release (this can be your fo
 
 ```bash
 cd /usr/src
-git clone https://github.com/signalwire/freeswitch -b v1.10
+git clone https://github.com/signalwire/freeswitch -b v1.11
 ```
 
 ---
