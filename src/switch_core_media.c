@@ -62,7 +62,8 @@ typedef enum {
 	SMF_INIT = (1 << 0),
 	SMF_READY = (1 << 1),
 	SMF_JB_PAUSED = (1 << 2),
-	SMF_VB_PAUSED = (1 << 3)
+	SMF_VB_PAUSED = (1 << 3),
+	SMF_FORCE_DECODE = (1 << 4)
 } smh_flag_t;
 
 typedef struct core_video_globals_s {
@@ -12990,7 +12991,15 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_receive_message(switch_core_se
 				const char *val;
 				int ok = 0;
 
-				if (!switch_channel_test_flag(session->channel, CF_VIDEO_READY) && 
+				/* set on either leg: decode and re-encode both directions even when the codecs match, and keep the jitter buffer running */
+				if (switch_true(switch_channel_get_variable(session->channel, "rtp_force_decode_during_bridge")) ||
+					switch_true(switch_channel_get_variable_partner(session->channel, "rtp_force_decode_during_bridge"))) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
+									  "%s force decode during bridge\n", switch_channel_get_name(session->channel));
+					switch_set_flag(smh, SMF_FORCE_DECODE);
+				}
+
+				if (!switch_channel_test_flag(session->channel, CF_VIDEO_READY) && !switch_test_flag(smh, SMF_FORCE_DECODE) &&
 					(!(val = switch_channel_get_variable(session->channel, "rtp_jitter_buffer_during_bridge")) || switch_false(val))) {
 					if (switch_channel_test_flag(session->channel, CF_JITTERBUFFER) && switch_channel_test_cap_partner(session->channel, CC_FS_RTP)) {
 						switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,
@@ -13058,6 +13067,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_receive_message(switch_core_se
 			}
 		}
 #endif
+
+		switch_clear_flag(smh, SMF_FORCE_DECODE);
 
 		if (switch_rtp_ready(a_engine->rtp_session)) {
 
@@ -15956,6 +15967,10 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_sess
 
 	if (session->bugs && !need_codec && !switch_test_flag(session, SSF_MEDIA_BUG_TAP_ONLY)) {
 		do_bugs = TRUE;
+		need_codec = TRUE;
+	}
+
+	if (!need_codec && session->media_handle && switch_test_flag(session->media_handle, SMF_FORCE_DECODE)) {
 		need_codec = TRUE;
 	}
 
