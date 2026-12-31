@@ -848,7 +848,8 @@ static switch_status_t do_chat_send(switch_event_t *message_event)
 	void *val;
 	const char *proto;
 	const char *replying;
-	const char *dest_proto;
+	const char *dest_proto_header;
+	char *dest_proto = NULL;
 	int do_skip = 0;
 
 	/*
@@ -861,11 +862,14 @@ static switch_status_t do_chat_send(switch_event_t *message_event)
 	const char *hint;
 	*/
 
-	dest_proto = switch_event_get_header(message_event, "dest_proto");
-
-	if (!dest_proto) {
+	/* Keep a copy: an application in the chatplan may replace or remove the dest_proto header, which
+	   frees its value, and it is still needed after the chatplan has run. */
+	if (!(dest_proto_header = switch_event_get_header(message_event, "dest_proto"))) {
 		return SWITCH_STATUS_FALSE;
 	}
+
+	dest_proto = strdup(dest_proto_header);
+	switch_assert(dest_proto);
 
 	/*
 
@@ -943,6 +947,8 @@ static switch_status_t do_chat_send(switch_event_t *message_event)
 	}
 
 	switch_event_fire(&dup);
+	switch_safe_free(dest_proto);
+
 	return status;
 }
 
