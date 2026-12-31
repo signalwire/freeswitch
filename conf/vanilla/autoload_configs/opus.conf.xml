@@ -29,6 +29,8 @@
         <!--<param name="sprop-maxcapturerate" value="0"/>-->
 	<!-- Enable automatic bitrate variation during the call based on RTCP feedback -->
 	<!--<param name="adjust-bitrate" value="1"/>-->
+	<!-- With adjust-bitrate: send 40 or 60 ms packets instead of 20 ms while the link is slow. Only for 20 ms ptime. -->
+	<!--<param name="adjust-ptime" value="40"/>-->
 	<!-- will enforce mono even if the remote party wants stereo. must be used in conjunction with param "max-audio-channels" set to 1 in switch.conf.xml. -->
 		<param name="mono" value="0"/>
     </settings>

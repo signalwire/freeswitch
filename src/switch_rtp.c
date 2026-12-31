@@ -428,6 +428,9 @@ struct switch_rtp {
 	uint32_t ts;
 	//uint32_t last_clock_ts;
 	uint32_t last_write_ts;
+	uint32_t write_skipped;
+	uint32_t last_write_skipped;
+	uint8_t write_ts_linear;
 	uint32_t last_read_ts;
 	uint32_t prev_read_ts;
 	uint32_t last_cng_ts;
@@ -1642,10 +1645,10 @@ static uint8_t get_next_write_ts(switch_rtp_t *rtp_session, uint32_t timestamp)
 	}
 
 	if (!changed) {
-		rtp_session->ts = rtp_session->last_write_ts + rtp_session->samples_per_interval;
+		rtp_session->ts = rtp_session->last_write_ts + rtp_session->samples_per_interval * (1 + rtp_session->last_write_skipped);
 	} else {
 		/* Send marker bit if timestamp is lower/same as before (resetted/new timer) */
-		if (abs((int32_t)(rtp_session->ts - rtp_session->last_write_ts)) > rtp_session->samples_per_interval 
+		if (abs((int32_t)(rtp_session->ts - rtp_session->last_write_ts)) > rtp_session->samples_per_interval * (1 + rtp_session->last_write_skipped)
 			&& !(rtp_session->rtp_bugs & RTP_BUG_NEVER_SEND_MARKER)) {
 			m++;
 		}
@@ -4570,6 +4573,15 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 	}
 
 	return status;
+}
+
+SWITCH_DECLARE(void) switch_rtp_skip_write(switch_rtp_t *rtp_session)
+{
+	if (rtp_session) {
+		rtp_session->write_skipped++;
+		/* the write timer no longer steps once per packet interval, so from here on timestamps are counted from the last packet */
+		rtp_session->write_ts_linear = 1;
+	}
 }
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_set_ssrc(switch_rtp_t *rtp_session, uint32_t ssrc)
@@ -9219,6 +9231,8 @@ static int rtp_common_write(switch_rtp_t *rtp_session,
 		}
 #endif
 		rtp_session->last_write_ts = this_ts;
+		rtp_session->last_write_skipped = rtp_session->write_skipped;
+		rtp_session->write_skipped = 0;
 		rtp_session->flags[SWITCH_RTP_FLAG_RESET] = 0;
 
 		if (rtp_session->queue_delay) {
@@ -9504,6 +9518,10 @@ SWITCH_DECLARE(int) switch_rtp_write_frame(switch_rtp_t *rtp_session, switch_fra
 		data = frame->data;
 		len = frame->datalen;
 		ts = rtp_session->flags[SWITCH_RTP_FLAG_RAW_WRITE] ? (uint32_t) frame->timestamp : 0;
+		if (!ts && rtp_session->write_ts_linear) {
+			/* the previous packet was longer by the intervals the encoder kept back before it */
+			ts = rtp_session->last_write_ts + rtp_session->samples_per_interval * (1 + rtp_session->last_write_skipped);
+		}
 	}
 
 	/*

@@ -16246,6 +16246,12 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_sess
 
 			session->write_codec->cur_frame = NULL;
 			frame->codec->cur_frame = NULL;
+
+			if (status == SWITCH_STATUS_SUCCESS && !session->enc_write_frame.datalen && !(flag & SFF_CNG)) {
+				/* the encoder kept this frame to send it in a later packet */
+				goto error;
+			}
+
 			switch (status) {
 			case SWITCH_STATUS_RESAMPLE:
 				resample++;
@@ -16356,6 +16362,12 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_write_frame(switch_core_sess
 
 				session->write_codec->cur_frame = NULL;
 				frame->codec->cur_frame = NULL;
+
+				if (status == SWITCH_STATUS_SUCCESS && !session->enc_write_frame.datalen && !(flag & SFF_CNG)) {
+					/* the encoder kept this frame to send it in a later packet */
+					continue;
+				}
+
 				switch (status) {
 				case SWITCH_STATUS_RESAMPLE:
 					resample++;

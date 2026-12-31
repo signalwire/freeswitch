@@ -223,6 +223,9 @@ SWITCH_DECLARE(void) switch_rtp_release_port(const char *ip, switch_port_t port)
 SWITCH_DECLARE(switch_status_t) switch_rtp_set_interval(switch_rtp_t *rtp_session, uint32_t ms_per_packet, uint32_t samples_per_interval);
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_session, uint32_t ms_per_packet, uint32_t samples_per_interval);
+
+/*! \brief One packet interval of audio was kept by the encoder and will go out in a later, longer packet */
+SWITCH_DECLARE(void) switch_rtp_skip_write(switch_rtp_t *rtp_session);
 /*!
   \brief create a new RTP session handle
   \param new_rtp_session a poiter to aim at the new session
