@@ -583,12 +583,17 @@ AM_CONDITIONAL([DISABLE_CC],[test "${disable_cc}" = "yes"])
 
 AC_ARG_ENABLE([system-xmlrpc-c],
   [AS_HELP_STRING([--enable-system-xmlrpc-c],
-    [use system lib for xmlrpc-c])],,
+    [use system lib for xmlrpc-c])],
+  [enable_xmlrpcc="$enableval"],
   [enable_xmlrpcc="no"])
 
 if test "${enable_xmlrpcc}" = "yes" ; then
-SYS_XMLRPC_CFLAGS=`xmlrpc-c-config --cflags`
-SYS_XMLRPC_LDFLAGS=`xmlrpc-c-config --libs`
+  AC_PATH_PROG([XMLRPC_C_CONFIG], [xmlrpc-c-config], [no])
+  if test "x$XMLRPC_C_CONFIG" = "xno" ; then
+    AC_MSG_ERROR([--enable-system-xmlrpc-c given but xmlrpc-c-config was not found; please install the xmlrpc-c devel package])
+  fi
+  SYS_XMLRPC_CFLAGS=`$XMLRPC_C_CONFIG --cflags`
+  SYS_XMLRPC_LDFLAGS=`$XMLRPC_C_CONFIG --libs`
 fi
 AC_SUBST(SYS_XMLRPC_CFLAGS)
 AC_SUBST(SYS_XMLRPC_LDFLAGS)
@@ -612,12 +617,12 @@ PA_LIBS=
 
 PKG_CHECK_MODULES(JACK, jack, have_jack=yes, have_jack=no)
 if test "x$have_jack" = "xyes" ; then
-PA_LIBS+=$JACK_LIBS
+PA_LIBS="$PA_LIBS $JACK_LIBS"
 fi
 
 AC_CHECK_LIB(asound, snd_pcm_open, have_alsa=yes, have_alsa=no)
 if test "x$have_alsa" = "xyes"  ; then
-PA_LIBS+=-lasound
+PA_LIBS="$PA_LIBS -lasound"
 fi
 
 AC_SUBST(PA_LIBS)
@@ -1472,13 +1477,17 @@ PKG_CHECK_MODULES([CODEC2], [codec2 >= 0.5],[],[
       CODEC2_CFLAGS=""
     ], [
     codec2="false"
-    if module_enabled mod_codec2; then
-        AC_MSG_ERROR([You must install libcodec2-dev to build mod_codec2])
-      else
-        AC_MSG_RESULT([no])
-      fi
     ])
+  ], [
+    codec2="false"
   ])
+  if test "x$codec2" = "xfalse"; then
+    if module_enabled mod_codec2; then
+      AC_MSG_ERROR([You must install libcodec2-dev to build mod_codec2])
+    else
+      AC_MSG_RESULT([no])
+    fi
+  fi
 ])
 
 AM_CONDITIONAL([HAVE_CODEC2],[$codec2])
@@ -1496,13 +1505,17 @@ PKG_CHECK_MODULES([FLITE], [flite >= 2],[],[
       FLITE_CFLAGS=""
     ], [
     flite="false"
-    if module_enabled mod_flite; then
-        AC_MSG_ERROR([You must install libflite-dev to build mod_flite])
-      else
-        AC_MSG_RESULT([no])
-      fi
     ])
+  ], [
+    flite="false"
   ])
+  if test "x$flite" = "xfalse"; then
+    if module_enabled mod_flite; then
+      AC_MSG_ERROR([You must install libflite-dev to build mod_flite])
+    else
+      AC_MSG_RESULT([no])
+    fi
+  fi
 ])
 
 AM_CONDITIONAL([HAVE_FLITE],[$flite])
@@ -1678,7 +1691,6 @@ AS_IF([test "x$enable_core_libedit_support" != "xno"],[
   PKG_CHECK_MODULES([LIBEDIT], [libedit >= 2.11],,[
     AC_MSG_RESULT([no])
     AC_CHECK_LIB([edit], [el_line], [LIBEDIT_LIBS=-ledit])
-    AC_CHECK_LIB([edit], [el_cursor], [ac_cv_has_el_cursor=yes])
     AC_CHECK_HEADER([histedit.h], [], [unset LIBEDIT_LIBS])
     AS_IF([test "x$LIBEDIT_LIBS" = "x"], [
       AC_MSG_ERROR([You need to either install libedit-dev (>= 2.11) or configure with --disable-core-libedit-support])
@@ -1727,13 +1739,16 @@ AS_IF([test "x$enable_core_libedit_support" != "xno"], [
   # If making changes here, don't forget to run autoheader and
   # update libs/esl/src/include/esl_config_auto.h.in manually.
   AC_DEFINE([HAVE_LIBEDIT], [1], [Define to 1 if you have libedit is available])
-if test x$ac_cv_has_el_cursor = xyes; then
-  AC_DEFINE([HAVE_EL_CURSOR], [1], [Define to 1 if you have libedit el_cursor support])
-fi
   save_LIBS="${LIBS}"
   save_CPPFLAGS="${CPPFLAGS}"
   LIBS="${LIBEDIT_LIBS}"
   CPPFLAGS="${LIBEDIT_CFLAGS}"
+  # Probe el_cursor against the libedit actually selected above (pkg-config
+  # or the -ledit fallback), so it is not skipped when pkg-config succeeds.
+  AC_CHECK_FUNC([el_cursor], [ac_cv_has_el_cursor=yes], [ac_cv_has_el_cursor=no])
+  if test "x$ac_cv_has_el_cursor" = "xyes"; then
+    AC_DEFINE([HAVE_EL_CURSOR], [1], [Define to 1 if you have libedit el_cursor support])
+  fi
   AC_CHECK_DECLS([EL_PROMPT_ESC, EL_REFRESH],,, [[#include <histedit.h>]])
   AC_CHECK_FUNCS([el_wset])
   LIBS="${save_LIBS}"
@@ -1765,7 +1780,7 @@ AM_CONDITIONAL([HAVE_MYSQL],[test "$found_mysql" = "yes"])
 # perl checks
 #
 
-AC_CHECK_PROG(PERL,perl,[ac_cv_have_perl=yes],[ac_cv_have_perl=no])
+AC_CHECK_PROG([ac_cv_have_perl],[perl],[yes],[no])
 
 # -a "x$ac_cv_have_EXTERN_h" != "xno"
 
@@ -1803,8 +1818,8 @@ AM_CONDITIONAL([HAVE_PERL],[test "x$ac_cv_have_perl" != "xno" -a "x$ac_cv_have_E
 # php checks
 #
 
-AC_CHECK_PROG(PHP,php,[ac_cv_have_php=yes],[ac_cv_have_php=no])
-AC_CHECK_PROG(PHP_CONFIG,php-config,[ac_cv_have_php_config=yes],[ac_cv_have_php_config=no])
+AC_CHECK_PROG([ac_cv_have_php],[php],[yes],[no])
+AC_CHECK_PROG([ac_cv_have_php_config],[php-config],[yes],[no])
 AM_CONDITIONAL([HAVE_PHP],[test "x$ac_cv_have_php" != "xno" -a "x$ac_cv_have_php_config" != "xno"])
 
 if test "x$ac_cv_have_php" != "xno" -a "x$ac_cv_have_php_config" != "xno"; then
@@ -1859,19 +1874,27 @@ then
 		fi
 		AC_MSG_RESULT([$PYTHON3_VER])
 
-		AC_MSG_CHECKING([for python3 distutils])
-		python3_result="`$PYTHON3 -c 'import distutils;' 2>&1`"
+		# distutils was removed from the standard library in Python 3.12, so
+		# use the stdlib sysconfig module instead.
+		AC_MSG_CHECKING([for python3 sysconfig])
+		python3_result="`$PYTHON3 -c 'import sysconfig;' 2>&1`"
 		if test -z "$python3_result" ; then
-			python3_has_distutils="yes"
+			python3_has_sysconfig="yes"
 		else
-			python3_has_distutils="no"
+			python3_has_sysconfig="no"
 		fi
-		AC_MSG_RESULT([$python3_has_distutils])
+		AC_MSG_RESULT([$python3_has_sysconfig])
 
-		if test "$python3_has_distutils" != "no" ; then
+		if test "$python3_has_sysconfig" != "no" ; then
 			AC_MSG_CHECKING([location of python3 site-packages])
 
-			PYTHON3_SITE_DIR="`$PYTHON3 -c 'from distutils import sysconfig; print(sysconfig.get_python_lib(0));'`"
+			# Keep the historical distutils answer where distutils (or the
+			# setuptools shim) is still importable, so existing installs do not
+			# move; otherwise ask sysconfig, preferring Debian's system scheme.
+			PYTHON3_SITE_DIR="`$PYTHON3 -c 'from distutils import sysconfig; print(sysconfig.get_python_lib(0));' 2>/dev/null`"
+			if test -z "$PYTHON3_SITE_DIR" ; then
+				PYTHON3_SITE_DIR="`$PYTHON3 -c 'import sysconfig as s; print(s.get_path("purelib", "deb_system") if "deb_system" in s.get_scheme_names() else s.get_path("purelib"));'`"
+			fi
 
 			if test -z "$PYTHON3_SITE_DIR" ; then
 				AC_MSG_ERROR([Unable to detect python3 site-packages path])
@@ -1882,12 +1905,12 @@ then
 			AC_SUBST([PYTHON3_SITE_DIR], [$PYTHON3_SITE_DIR])
 
 			#
-			# python3 distutils found, get settings from python3 directly
+			# get settings from python3 sysconfig directly
 			#
-			PYTHON3_CFLAGS="`$PYTHON3 -c 'from distutils import sysconfig; flags = [[\"-I\" + sysconfig.get_python_inc(0), \"-I\" + sysconfig.get_python_inc(1), \" \".join(sysconfig.get_config_var(\"CFLAGS\").split())]]; print(\" \".join(flags));' | sed -e 's/-arch i386//g;s/-arch x86_64//g'`"
-			PYTHON3_LDFLAGS="`$PYTHON3 -c 'from distutils import sysconfig; ldver = sysconfig.get_config_var(\"LDVERSION\"); libs = sysconfig.get_config_var(\"LIBS\").split() + sysconfig.get_config_var(\"SYSLIBS\").split(); libs.append(\"-lpython\" + [[ldver,sysconfig.get_config_var(\"VERSION\")]][[ldver==None]]); print(\" \".join(libs));'`"
-			PYTHON3_LIB="`$PYTHON3 -c 'from distutils import sysconfig; ldver = sysconfig.get_config_var(\"LDVERSION\"); print(\"python\" + [[ldver,sysconfig.get_config_var(\"VERSION\")]][[ldver==None]]);'`"
-			PYTHON3_LIBDIR="`$PYTHON3 -c 'from distutils import sysconfig; print(sysconfig.get_config_var(\"LIBDIR\"));'`"
+			PYTHON3_CFLAGS="`$PYTHON3 -c 'import sysconfig; flags = [[\"-I\" + sysconfig.get_path(\"include\"), \"-I\" + sysconfig.get_path(\"platinclude\"), \" \".join(sysconfig.get_config_var(\"CFLAGS\").split())]]; print(\" \".join(flags));' | sed -e 's/-arch i386//g;s/-arch x86_64//g'`"
+			PYTHON3_LDFLAGS="`$PYTHON3 -c 'import sysconfig; ldver = sysconfig.get_config_var(\"LDVERSION\"); libs = sysconfig.get_config_var(\"LIBS\").split() + sysconfig.get_config_var(\"SYSLIBS\").split(); libs.append(\"-lpython\" + [[ldver,sysconfig.get_config_var(\"VERSION\")]][[ldver==None]]); print(\" \".join(libs));'`"
+			PYTHON3_LIB="`$PYTHON3 -c 'import sysconfig; ldver = sysconfig.get_config_var(\"LDVERSION\"); print(\"python\" + [[ldver,sysconfig.get_config_var(\"VERSION\")]][[ldver==None]]);'`"
+			PYTHON3_LIBDIR="`$PYTHON3 -c 'import sysconfig; print(sysconfig.get_config_var(\"LIBDIR\"));'`"
 
 			# handle python3 being installed into /usr/local
 			AC_MSG_CHECKING([python3 libdir])
@@ -1924,8 +1947,8 @@ then
 			fi
 		else
 			AS_IF([test "$with_python3" = "try"],
-				[AC_MSG_WARN([Could not find or use python3 distutils module: $python3_result])],
-				[AC_MSG_ERROR([Could not find or use python3 distutils module: $python3_result])]
+				[AC_MSG_WARN([Could not find or use python3 sysconfig module: $python3_result])],
+				[AC_MSG_ERROR([Could not find or use python3 sysconfig module: $python3_result])]
 			)
 		fi
 
@@ -1933,7 +1956,7 @@ then
 		CFLAGS="$save_CFLAGS"
 
 		unset python3_has_threads
-		unset python3_has_distutils
+		unset python3_has_sysconfig
 		unset python3_result
 	else
 		AS_IF([test "$with_python3" = "try"],
