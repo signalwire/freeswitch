@@ -30,21 +30,19 @@
 #ifndef SWITCH_OPUS_PARSE_H
 #define SWITCH_OPUS_PARSE_H
 
-typedef enum { false, true } bool_t;
-
 typedef struct opus_packet_info {
 	int16_t vad;
 	int16_t vad_ms;
 	int16_t fec;
 	int16_t fec_ms;
-	bool_t stereo;
+	switch_bool_t stereo;
 	/* number of opus frames in the packet */
 	int16_t frames;
 	int16_t config;
 	int16_t channels;
 	int16_t ms_per_frame;
 	int32_t ptime_ts;
-	bool_t valid;
+	switch_bool_t valid;
 	/* number of silk_frames in an opus frame */
 	int16_t frames_silk;
 	/* VAD flag of all 20 ms silk-frames of the packet; LSB the first frame, MSB: the last */
