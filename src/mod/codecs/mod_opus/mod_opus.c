@@ -39,6 +39,7 @@
 #define SWITCH_OPUS_MAX_BITRATE 510000
 
 #define SWITCH_OPUS_MIN_FEC_BITRATE 12400
+#define SWITCH_OPUS_DRED_LOOKAHEAD 10 /* packets to look ahead in the jitter buffer for DRED */
 
 SWITCH_MODULE_LOAD_FUNCTION(mod_opus_load);
 SWITCH_MODULE_DEFINITION(mod_opus, mod_opus_load, NULL, NULL);
@@ -107,6 +108,7 @@ static opus_codec_settings_t default_codec_settings_16k = {
 
 struct dec_stats {
 	uint32_t fec_counter;
+	uint32_t dred_counter;
 	uint32_t plc_counter;
 	uint32_t frame_counter;
 };
@@ -140,6 +142,12 @@ struct opus_context {
 	opus_codec_settings_t codec_settings;
 	int look_check;
 	int look_ts;
+#ifdef OPUS_SET_DRED_DURATION_REQUEST /* libopus >= 1.5 */
+	OpusDREDDecoder *dred_decoder;
+	OpusDRED *dred;
+	uint32_t dred_ts; /* RTP timestamp of the packet last parsed into dred */
+	int dred_avail; /* samples of redundancy found in that packet */
+#endif
 	dec_stats_t decoder_stats;
 	enc_stats_t encoder_stats;
 	codec_control_state_t control_state;
@@ -161,6 +169,8 @@ struct {
 	switch_bool_t adjust_bitrate;
 	int debuginfo;
 	switch_bool_t use_jb_lookahead;
+	int dred_duration;
+	switch_bool_t dred_decode;
 	switch_mutex_t *mutex;
 	switch_bool_t mono;
 } opus_prefs;
@@ -677,6 +687,26 @@ static switch_status_t switch_opus_init(switch_codec_t *codec, switch_codec_flag
 			opus_encoder_ctl(context->encoder_object, OPUS_SET_DTX(opus_codec_settings.usedtx));
 		}
 
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+		{
+			/* DRED: channel variable opus_dred_duration (msec) overrides dred-duration for this call */
+			int dred_duration = opus_prefs.dred_duration;
+			const char *var;
+
+			if (session && (var = switch_channel_get_variable(switch_core_session_get_channel(session), "opus_dred_duration"))) {
+				dred_duration = atoi(var);
+			}
+
+			if (dred_duration > 0) {
+				if (opus_encoder_ctl(context->encoder_object, OPUS_SET_DRED_DURATION(dred_duration / 10)) == OPUS_OK) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus encoder: DRED enabled, up to %d ms\n", dred_duration);
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus encoder: DRED duration %d ms refused by this libopus, ignoring\n", dred_duration);
+				}
+			}
+		}
+#endif
+
 		if (opus_prefs.adjust_bitrate) {
 			switch_set_flag(codec, SWITCH_CODEC_FLAG_HAS_ADJ_BITRATE);
 		}
@@ -716,6 +746,20 @@ static switch_status_t switch_opus_init(switch_codec_t *codec, switch_codec_flag
 
 			return SWITCH_STATUS_GENERR;
 		}
+
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+		if (opus_prefs.dred_decode) {
+			context->dred_decoder = opus_dred_decoder_create(NULL);
+			context->dred = opus_dred_alloc(NULL);
+			if (!context->dred_decoder || !context->dred) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "Opus decoder: DRED not supported by this libopus, ignoring\n");
+				opus_dred_decoder_destroy(context->dred_decoder);
+				opus_dred_free(context->dred);
+				context->dred_decoder = NULL;
+				context->dred = NULL;
+			}
+		}
+#endif
 	}
 
 	context->codec_settings = opus_codec_settings;
@@ -732,9 +776,18 @@ static switch_status_t switch_opus_destroy(switch_codec_t *codec)
 		if (context->decoder_object) {
 			switch_core_session_t *session = codec->session;
 			if (session) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,"Opus decoder stats: Frames[%d] PLC[%d] FEC[%d]\n",
-										context->decoder_stats.frame_counter, context->decoder_stats.plc_counter-context->decoder_stats.fec_counter, context->decoder_stats.fec_counter);
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG,"Opus decoder stats: Frames[%d] PLC[%d] FEC[%d] DRED[%d]\n",
+										context->decoder_stats.frame_counter, context->decoder_stats.plc_counter-context->decoder_stats.fec_counter-context->decoder_stats.dred_counter,
+										context->decoder_stats.fec_counter, context->decoder_stats.dred_counter);
 			}
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+			if (context->dred) {
+				opus_dred_decoder_destroy(context->dred_decoder);
+				opus_dred_free(context->dred);
+				context->dred_decoder = NULL;
+				context->dred = NULL;
+			}
+#endif
 			opus_decoder_destroy(context->decoder_object);
 			context->decoder_object = NULL;
 		}
@@ -824,11 +877,15 @@ static switch_status_t switch_opus_decode(switch_codec_t *codec,
 {
 	struct opus_context *context = codec->private_info;
 	int samples = 0;
-	int fec = 0, plc = 0;
+	int fec = 0, plc = 0, dred = 0;
 	int32_t frame_size = 0, last_frame_size = 0;
 	uint32_t frame_samples;
 	uint8_t buf[SWITCH_RTP_MAX_BUF_LEN];
 	switch_core_session_t *session = codec->session;
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+	int dred_look = 0;
+	uint32_t dred_len = 0, dred_ts = 0;
+#endif
 
 	if (!context) {
 		return SWITCH_STATUS_FALSE;
@@ -891,6 +948,22 @@ static switch_status_t switch_opus_decode(switch_codec_t *codec,
 						}
 					}
 				}
+
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+				if (!fec && context->dred) {
+					int look;
+
+					/* no FEC for this frame: the nearest later packet may carry DRED that covers it */
+					for (look = 1; look <= SWITCH_OPUS_DRED_LOOKAHEAD; look++) {
+						if (switch_jb_peek_frame(jb, ts, seq, look, &frame) == SWITCH_STATUS_SUCCESS) {
+							dred_look = look;
+							dred_len = frame.datalen;
+							dred_ts = frame.timestamp;
+							break;
+						}
+					}
+				}
+#endif
 			}
 		}
 
@@ -925,7 +998,30 @@ static switch_status_t switch_opus_decode(switch_codec_t *codec,
 	/* a frame for which we decode FEC will be counted twice */
 	context->decoder_stats.frame_counter++;
 
-	samples = opus_decode(context->decoder_object, encoded_data, encoded_data_len, decoded_data, frame_size, fec);
+#ifdef OPUS_SET_DRED_DURATION_REQUEST
+	if (dred_look) {
+		opus_int32 rate = 0, offset = dred_look * frame_size;
+
+		if (!context->dred_avail || context->dred_ts != dred_ts) {
+			opus_decoder_ctl(context->decoder_object, OPUS_GET_SAMPLE_RATE(&rate));
+			context->dred_avail = opus_dred_parse(context->dred_decoder, context->dred, buf, dred_len, offset < rate ? offset : rate, rate, NULL, 0);
+			context->dred_ts = dred_ts;
+		}
+
+		if (context->dred_avail >= offset) {
+			samples = opus_decoder_dred_decode(context->decoder_object, context->dred, offset, decoded_data, frame_size);
+			context->decoder_stats.dred_counter++;
+			dred = 1;
+			if (globals.debug || context->debug) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "MISSING FRAME: DRED from %d packet(s) ahead\n", dred_look);
+			}
+		}
+	}
+#endif
+
+	if (!dred) {
+		samples = opus_decode(context->decoder_object, encoded_data, encoded_data_len, decoded_data, frame_size, fec);
+	}
 
 	if (samples < 0) {
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Decoder Error: %s fs:%u plc:%s!\n",
@@ -1075,6 +1171,14 @@ static switch_status_t opus_load_config(switch_bool_t reload)
 				opus_prefs.bitrate_negotiation = switch_true(val);
 			} else if (!strcasecmp(key, "use-jb-lookahead")) {
 				opus_prefs.use_jb_lookahead = switch_true(val);
+			} else if (!strcasecmp(key, "dred-duration")) { /* encoder, msec of Deep Redundancy to add (0-1040), libopus >= 1.5 built with DRED. Only helps a far end that decodes DRED */
+				opus_prefs.dred_duration = atoi(val);
+				if (opus_prefs.dred_duration < 0 || opus_prefs.dred_duration > 1040) {
+					switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING, "Invalid dred-duration %d, must be 0-1040, ignoring\n", opus_prefs.dred_duration);
+					opus_prefs.dred_duration = 0;
+				}
+			} else if (!strcasecmp(key, "dred-decode")) { /* decoder, recover lost frames from DRED in later packets found in the jitter buffer */
+				opus_prefs.dred_decode = switch_true(val);
 			} else if (!strcasecmp(key, "keep-fec-enabled")) { /* encoder */
 				opus_prefs.keep_fec = switch_true(val);
 			} else if (!strcasecmp(key, "advertise-useinbandfec")) { /*decoder, has meaning only for FMTP: useinbandfec=1 by default */
