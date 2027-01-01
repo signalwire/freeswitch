@@ -782,6 +782,24 @@ SWITCH_MODULE_LOAD_FUNCTION(mod_spandsp_init)
 	switch_application_interface_t *app_interface;
 	switch_api_interface_t *api_interface;
 
+#if defined(SPANDSP_HAS_STATE_SIZE)
+	/* This module allocates spandsp's fax, T.38 terminal and T.38 gateway states itself
+	   (SPANDSP_EXPOSE_INTERNAL_STRUCTURES), so it must be built against the same private
+	   headers as the library it runs with. A library with bigger structures would overrun
+	   the allocation on the first fax. Refuse to load instead. */
+	if (fax_state_size() != sizeof(fax_state_t)
+		|| t38_terminal_state_size() != sizeof(t38_terminal_state_t)
+		|| t38_gateway_state_size() != sizeof(t38_gateway_state_t)) {
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_CRIT,
+						  "mod_spandsp was built against different spandsp headers than the library it is running with "
+						  "(fax %u/%u, T.38 terminal %u/%u, T.38 gateway %u/%u bytes, module/library). Rebuild mod_spandsp; not loading.\n",
+						  (unsigned int) sizeof(fax_state_t), (unsigned int) fax_state_size(),
+						  (unsigned int) sizeof(t38_terminal_state_t), (unsigned int) t38_terminal_state_size(),
+						  (unsigned int) sizeof(t38_gateway_state_t), (unsigned int) t38_gateway_state_size());
+		return SWITCH_STATUS_TERM;
+	}
+#endif
+
 
 	if (switch_event_reserve_subclass(MY_EVENT_TDD_RECV_MESSAGE) != SWITCH_STATUS_SUCCESS) {
 		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Couldn't register subclass %s!\n", MY_EVENT_TDD_RECV_MESSAGE);

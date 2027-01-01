@@ -1,0 +1,119 @@
+<?xml version="1.0"?>
+<document type="freeswitch/xml">
+  <section name="configuration" description="Various Configuration">
+    <configuration name="modules.conf" description="Modules">
+      <modules>
+        <load module="mod_console"/>
+        <load module="mod_sofia"/>
+        <load module="mod_commands"/>
+        <load module="mod_dptools"/>
+        <load module="mod_dialplan_xml"/>
+        <load module="mod_tone_stream"/>
+        <load module="mod_sndfile"/>
+      </modules>
+    </configuration>
+
+    <configuration name="console.conf" description="Console Logger">
+      <mappings>
+        <map name="all" value="console,debug,info,notice,warning,err,crit,alert"/>
+      </mappings>
+      <settings>
+        <param name="colorize" value="true"/>
+        <param name="loglevel" value="debug"/>
+      </settings>
+    </configuration>
+
+    <configuration name="timezones.conf" description="Timezones">
+      <timezones>
+          <zone name="GMT" value="GMT0" />
+      </timezones>
+    </configuration>
+
+    <configuration name="spandsp.conf" description="Tone detector descriptors">
+      <fax-settings>
+        <param name="use-ecm" value="true"/>
+        <param name="verbose" value="false"/>
+        <param name="disable-v17" value="false"/>
+        <param name="ident" value="SpanDSP Fax Ident"/>
+        <param name="header" value="SpanDSP Fax Header"/>
+        <param name="spool-dir" value="$${temp_dir}"/>
+        <param name="file-prefix" value="faxrx"/>
+      </fax-settings>
+    </configuration>
+
+    <configuration name="sofia.conf" description="SofiaSIP">
+      <profiles>
+        <!-- Sends the FAX -->
+        <profile name="fax-a">
+          <domains>
+            <domain name="all" alias="false" parse="false"/>
+          </domains>
+          <settings>
+            <param name="debug" value="1"/>
+            <param name="shutdown-on-fail" value="true"/>
+            <param name="username" value="FreeSWITCH"/>
+            <param name="user-agent-string" value="FreeSWITCH"/>
+            <param name="sip-trace" value="yes"/>
+            <param name="sip-port" value="55060"/>
+            <param name="dialplan" value="XML"/>
+            <param name="context" value="default"/>
+            <param name="inbound-codec-prefs" value="PCMU"/>
+            <param name="outbound-codec-prefs" value="PCMU"/>
+            <param name="rtp-timer-name" value="soft"/>
+            <param name="local-network-acl" value="localnet.auto"/>
+            <param name="manage-presence" value="false"/>
+            <param name="auth-calls" value="false"/>
+            <param name="rtp-ip" value="$${local_ip_v4}"/>
+            <param name="sip-ip" value="$${local_ip_v4}"/>
+            <param name="ext-rtp-ip" value="$${local_ip_v4}"/>
+            <param name="ext-sip-ip" value="$${local_ip_v4}"/>
+            <param name="rtp-timeout-sec" value="300"/>
+            <param name="tls" value="false"/>
+          </settings>
+        </profile>
+        <!-- Receives the FAX -->
+        <profile name="fax-b">
+          <domains>
+            <domain name="all" alias="false" parse="false"/>
+          </domains>
+          <settings>
+            <param name="debug" value="1"/>
+            <param name="shutdown-on-fail" value="true"/>
+            <param name="username" value="FreeSWITCH"/>
+            <param name="user-agent-string" value="FreeSWITCH"/>
+            <param name="sip-trace" value="yes"/>
+            <param name="sip-port" value="55080"/>
+            <param name="dialplan" value="XML"/>
+            <param name="context" value="fax"/>
+            <param name="inbound-codec-prefs" value="PCMU"/>
+            <param name="outbound-codec-prefs" value="PCMU"/>
+            <param name="rtp-timer-name" value="soft"/>
+            <param name="local-network-acl" value="localnet.auto"/>
+            <param name="manage-presence" value="false"/>
+            <param name="auth-calls" value="false"/>
+            <param name="rtp-ip" value="$${local_ip_v4}"/>
+            <param name="sip-ip" value="$${local_ip_v4}"/>
+            <param name="ext-rtp-ip" value="$${local_ip_v4}"/>
+            <param name="ext-sip-ip" value="$${local_ip_v4}"/>
+            <param name="rtp-timeout-sec" value="300"/>
+            <param name="tls" value="false"/>
+          </settings>
+        </profile>
+      </profiles>
+    </configuration>
+  </section>
+
+  <section name="dialplan" description="Regex/XML Dialplan">
+    <context name="fax">
+      <extension name="rxfax_t38">
+        <condition field="destination_number" expression="^rxfax_t38$">
+          <action application="set" data="fax_enable_t38=true"/>
+          <action application="set" data="fax_use_ecm=true"/>
+          <action application="answer" data=""/>
+          <action application="rxfax" data="$${temp_dir}/test_mod_spandsp_rx.tif"/>
+          <action application="hangup" data=""/>
+        </condition>
+      </extension>
+    </context>
+  </section>
+</document>

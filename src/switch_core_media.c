@@ -407,6 +407,8 @@ SWITCH_DECLARE(uint32_t) switch_core_media_get_video_fps(switch_core_session_t *
 	return fps;
 }
 
+static void copy_t38_options(switch_t38_options_t *t38_options, switch_core_session_t *session, switch_bool_t answer);
+
 static switch_t38_options_t * switch_core_media_process_udptl(switch_core_session_t *session, sdp_session_t *sdp, sdp_media_t *m)
 {
 	switch_t38_options_t *t38_options = switch_channel_get_private(session->channel, "t38_options");
@@ -427,6 +429,10 @@ static switch_t38_options_t * switch_core_media_process_udptl(switch_core_sessio
 	}
 
 	t38_options->remote_port = (switch_port_t)m->m_port;
+
+	/* An SDP without T38FaxVersion means version 0 (T.38 Annex D). Do not keep a version
+	   left from an earlier offer or answer on this leg. */
+	t38_options->T38FaxVersion = 0;
 
 	if (sdp->sdp_origin) {
 		t38_options->sdp_o_line = switch_core_session_strdup(session, sdp->sdp_origin->o_username);
@@ -613,7 +619,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_process_t38_passthru(switch_co
 		switch_channel_execute_on(session->channel, "execute_on_audio_change");
 	}
 
-	switch_core_media_copy_t38_options(t38_options, other_session);
+	/* t38_options is the far leg's answer, going back to the leg that offered */
+	copy_t38_options(t38_options, other_session, SWITCH_TRUE);
 
 	return SWITCH_STATUS_SUCCESS;
 
@@ -3418,18 +3425,59 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_write_frame(switch_core_sessio
 }
 
 
-//?
-SWITCH_DECLARE(void) switch_core_media_copy_t38_options(switch_t38_options_t *t38_options, switch_core_session_t *session)
+/* The highest T.38 version a T.38 passthru may carry: the channel variable
+   t38_passthru_max_version on either leg (0 to 3). The default is 0, which is what
+   passthru always offered before. */
+static uint16_t t38_passthru_max_version(switch_core_session_t *session)
+{
+	switch_channel_t *channel = switch_core_session_get_channel(session);
+	const char *var;
+	int max_version = 0;
+
+	if (!(var = switch_channel_get_variable(channel, "t38_passthru_max_version"))) {
+		var = switch_channel_get_variable_partner(channel, "t38_passthru_max_version");
+	}
+	if (!zstr(var)) {
+		max_version = atoi(var);
+		if (max_version < 0) {
+			max_version = 0;
+		} else if (max_version > 3) {
+			max_version = 3;
+		}
+	}
+	return (uint16_t) max_version;
+}
+
+/* Copy the T.38 options of one leg to the other. For an offer, t38_options is what one leg
+   offered, and session is the leg the offer goes on to. For an answer, t38_options is what
+   the far leg answered, and session is the leg that made the offer: its own options still
+   hold the version it offered. The answer must carry the version agreed on the far leg,
+   never more than was offered, or the two ends run different T.38 versions. */
+static void copy_t38_options(switch_t38_options_t *t38_options, switch_core_session_t *session, switch_bool_t answer)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	switch_t38_options_t *local_t38_options = switch_channel_get_private(channel, "t38_options");
+	uint16_t version;
+	uint16_t max_version;
 
 	switch_assert(t38_options);
 
-	if (!local_t38_options) {
-		local_t38_options = switch_core_session_alloc(session, sizeof(switch_t38_options_t));
+	max_version = t38_passthru_max_version(session);
+	version = t38_options->T38FaxVersion;
+	if (version > max_version) {
+		version = max_version;
 	}
 
+	if (!local_t38_options) {
+		local_t38_options = switch_core_session_alloc(session, sizeof(switch_t38_options_t));
+	} else if (answer && local_t38_options->T38FaxVersion < version) {
+		version = local_t38_options->T38FaxVersion;
+	}
+
+	switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_DEBUG, "%s T.38 passthru %s: version %d (other leg %d, max %d)\n",
+					  switch_channel_get_name(channel), answer ? "answer" : "offer", version, t38_options->T38FaxVersion, max_version);
+
+	local_t38_options->T38FaxVersion = version;
 	local_t38_options->T38MaxBitRate = t38_options->T38MaxBitRate;
 	local_t38_options->T38FaxFillBitRemoval = t38_options->T38FaxFillBitRemoval;
 	local_t38_options->T38FaxTranscodingMMR = t38_options->T38FaxTranscodingMMR;
@@ -3445,6 +3493,12 @@ SWITCH_DECLARE(void) switch_core_media_copy_t38_options(switch_t38_options_t *t3
 
 	switch_channel_set_private(channel, "t38_options", local_t38_options);
 
+}
+
+//?
+SWITCH_DECLARE(void) switch_core_media_copy_t38_options(switch_t38_options_t *t38_options, switch_core_session_t *session)
+{
+	copy_t38_options(t38_options, session, SWITCH_FALSE);
 }
 
 //?
