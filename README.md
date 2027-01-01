@@ -22,12 +22,12 @@ If you need assistance or have an interest in using a commercially supported bui
 
 The main index for documentation is available at:
 
-  * https://freeswitch.org/confluence/
+  * https://developer.signalwire.com/freeswitch/
 
 
 ### Release notes:
 
-  * https://freeswitch.org/confluence/display/FREESWITCH/Release+Notes
+  * https://developer.signalwire.com/freeswitch/reference/release-notes/
 
 ### Build from source
 
@@ -65,9 +65,5 @@ This is the place to get answers faster and chat with other users in real time. 
 
 Slack Community:
   * https://signalwire.community/
-
-Mailing list (ARCHIVED):
-
-  * http://lists.freeswitch.org/pipermail/freeswitch-users/
 
 **Thank you for using FreeSWITCH!**
