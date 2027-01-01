@@ -7987,6 +7987,15 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 				}
 
 				if (status == SWITCH_STATUS_NOOP) {
+					/* The inject DoS checks also drop the ping_socket() wake-up, so honor a pending break here:
+					   without a timer (e.g. UDPTL) the next poll could otherwise block for poll_sec. */
+					if (rtp_session->flags[SWITCH_RTP_FLAG_BREAK]) {
+						switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_BREAK);
+						bytes = 0;
+						reset_jitter_seq(rtp_session);
+						return_cng_frame();
+					}
+
 					goto recvfrom;
 				}
 
