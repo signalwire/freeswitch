@@ -7610,6 +7610,16 @@ static switch_status_t read_rtcp_packet(switch_rtp_t *rtp_session, switch_size_t
 		*bytes = 0;
 	}
 
+	if (*bytes == sizeof(uint32_t)) {
+		uint32_t ping;
+
+		memcpy(&ping, rtp_session->rtcp_recv_msg_p, sizeof(ping));
+
+		if (ping == UINT_MAX) {
+			*bytes = 0;
+		}
+	}
+
 	switch_mutex_lock(rtp_session->ice_mutex);
 	if (rtp_session->rtcp_dtls) {
 		char *b = (char *) rtp_session->rtcp_recv_msg_p;
