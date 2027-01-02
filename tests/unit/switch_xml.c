@@ -366,6 +366,51 @@ test_utf_8_wide_done:
 			switch_xml_free(xml);
 		}
 		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_parse_file_leaves_no_copy)
+		{
+			/* switch_xml_parse_file() writes a preprocessed copy of the file to the log directory and parses that. */
+			struct {
+				const char *what;
+				const char *text;
+				int document;
+			} files[] = {
+				{ "good file", "<document><section/></document>\n", 1 },
+				{ "broken file", "<document><section>\n", 1 },	/* a document that carries the error */
+				{ "empty file", "", 0 },
+				{ "declaration only", "<?xml version=\"1.0\"?>\n", 0 },
+				{ "missing file", NULL, 0 }
+			};
+			char *path = switch_core_sprintf(fst_pool, "%s%sleaves_no_copy.xml", SWITCH_GLOBAL_dirs.temp_dir, SWITCH_PATH_SEPARATOR);
+			char *copy = switch_core_sprintf(fst_pool, "%s%sleaves_no_copy.xml.fsxml", SWITCH_GLOBAL_dirs.log_dir, SWITCH_PATH_SEPARATOR);
+			char *copy_tmp = switch_core_sprintf(fst_pool, "%s.tmp", copy);
+			int i;
+
+			for (i = 0; i < 5; i++) {
+				switch_xml_t xml;
+
+				remove(path);
+				if (files[i].text) {
+					FILE *file = fopen(path, "w");
+
+					fst_requires(file != NULL);
+					fputs(files[i].text, file);
+					fclose(file);
+				}
+
+				xml = switch_xml_parse_file(path);
+				fst_xcheck((xml != NULL) == files[i].document, switch_core_sprintf(fst_pool, "%s: document or not", files[i].what));
+				switch_xml_free(xml);
+
+				fst_xcheck(switch_file_exists(copy, fst_pool) != SWITCH_STATUS_SUCCESS, switch_core_sprintf(fst_pool, "%s: .fsxml left behind", files[i].what));
+				fst_xcheck(switch_file_exists(copy_tmp, fst_pool) != SWITCH_STATUS_SUCCESS, switch_core_sprintf(fst_pool, "%s: .fsxml.tmp left behind", files[i].what));
+				remove(copy);
+				remove(copy_tmp);
+			}
+
+			remove(path);
+		}
+		FST_TEST_END()
 	}
 	FST_SUITE_END()
 }
