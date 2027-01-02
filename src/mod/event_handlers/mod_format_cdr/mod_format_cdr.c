@@ -290,7 +290,13 @@ static switch_status_t my_on_reporting_cb(switch_core_session_t *session, cdr_pr
 				if (!strcasecmp(profile->format, "json")) {
 					wrote += write(fd, "\n", 1);
 				}
-				wrote++;
+				// wrote never really gets used, so incrementing it regardless is silly and breaks error detection
+				// wrote++;
+
+				if(!wrote) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error writing cdr_text %s out to %s\n", cdr_text, path);
+				}
+
 				close(fd);
 			} else {
 				char ebuf[512] = { 0 };
@@ -459,7 +465,13 @@ static switch_status_t my_on_reporting_cb(switch_core_session_t *session, cdr_pr
 				if (!strcasecmp(profile->format, "json")) {
 					wrote += write(fd, "\n", 1);
 				}
-				wrote++;
+				// wrote never really gets used, so incrementing it regardless is silly and breaks error detection
+				// wrote++;
+
+				if(!wrote) {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error writing cdr_text %s out to %s\n", cdr_text, path);
+				}
+				
 				close(fd);
 			} else {
 				char ebuf[512] = { 0 };
