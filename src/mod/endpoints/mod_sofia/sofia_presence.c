@@ -539,10 +539,10 @@ static void actual_sofia_presence_mwi_event_handler(switch_event_t *event)
 					if ((profile = sofia_glue_find_profile(m->val))) {
 
 						sofia_glue_execute_sql2str(profile, profile->dbh_mutex, sql, buf, sizeof(buf));
+						sofia_glue_release_profile(profile);
 						if (!zstr(buf)) {
 							break;
 						}
-						sofia_glue_release_profile(profile);
 					}
 				}
 
